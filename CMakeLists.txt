@@ -51,6 +51,7 @@ target_link_libraries(xenzCli PUBLIC xenzRepoSync)
 add_executable(xenz src/cli/main.cpp)
 target_link_libraries(xenz PRIVATE xenzCli)
 target_compile_options(xenz PRIVATE -Wall -Wextra -Wpedantic)
+install(TARGETS xenz RUNTIME DESTINATION bin)
 
 include(CTest)
 if(BUILD_TESTING)
