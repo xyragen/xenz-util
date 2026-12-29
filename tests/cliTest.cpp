@@ -170,8 +170,21 @@ int main() {
 				  "    version: \"1.0.0\"\n"
 				  "    description: demo package\n"
 				  "    upstream_commit: " + commit + "\n"
-				  "    build_dependencies: []\n"
+				  "    build_dependencies: [\"sys-devel/toolchain\"]\n"
 				  "    runtime_dependencies: []\n");
+			const auto providedDir = installRoot / "var/db/xenz/provided/sys-devel";
+			std::filesystem::create_directories(providedDir);
+			write(providedDir / "toolchain", "provided by build environment\n");
+			const auto buildConfig = baseDir / "xenzmil.conf";
+			write(buildConfig,
+				  "[system]\n"
+				  "init = \"openrc\"\n"
+				  "[toolchain]\n"
+				  "cc = \"gcc\"\n"
+				  "cxx = \"g++\"\n"
+				  "linker = \"ld\"\n"
+				  "jobs = 1\n");
+			setenv("XENZ_CONFIG", buildConfig.c_str(), 1);
 
 			const char* oldPath = std::getenv("PATH");
 			const std::string newPath = std::string(XENZ_PACKAGEPATCH_DIR) + ":" +
@@ -185,11 +198,23 @@ int main() {
 				errors);
 			if (oldPath)
 				setenv("PATH", oldPath, 1);
+			unsetenv("XENZ_CONFIG");
 			if (status != 0)
 				throw std::runtime_error("package install failed: " + errors.str());
 			if (!std::filesystem::exists(installedFile))
 				throw std::runtime_error("package install did not create installed file");
 
+			{
+				std::ostringstream againOutput;
+				std::ostringstream againErrors;
+				const int againStatus = xenz::cli::run(
+					{"pkg", "--install", "sys-apps/demo", "--root", installRoot.string()},
+					againOutput, againErrors);
+				if (againStatus != 0)
+					throw std::runtime_error("repeated package install failed: " + againErrors.str());
+				if (againOutput.str().find("already installed") == std::string::npos)
+					throw std::runtime_error("repeated package install was not skipped");
+			}
 			{
 				std::ostringstream removeOutput;
 				std::ostringstream removeErrors;

@@ -41,6 +41,13 @@ namespace {
 
 namespace fs = std::filesystem;
 
+std::string configFilePath() {
+	const char* overridePath = std::getenv("XENZ_CONFIG");
+	if (overridePath && *overridePath)
+		return overridePath;
+	return "/etc/xenzmil/xenzmil.conf";
+}
+
 int usage(std::ostream& errors) {
 	errors << "usage: xenz pkg --search <query> [--index-file <path>]\n"
 			  "usage: xenz pkg --install <category/package> [--root=<path>]\n"
@@ -156,7 +163,7 @@ int search(const std::vector<std::string>& arguments, std::ostream& output, std:
 		}
 	}
 	if (indexPaths.empty()) {
-		const auto config = config::load("/etc/xenzmil/xenzmil.conf");
+		const auto config = config::load(configFilePath());
 		if (!config.repos.localIsoPkgs.empty())
 			indexPaths.push_back(
 				(fs::path(config.repos.localIsoPkgs) / "index.yml").string());
@@ -191,9 +198,26 @@ const index::PackageMetadata* findPackage(const index::PackageIndex& indexData,
 	return nullptr;
 }
 
+fs::path installedManifestPath(const fs::path& root, const std::string& packageId) {
+	return root / "var/db/xenz/installed" / packageId;
+}
+
+fs::path providedMarkerPath(const fs::path& root, const std::string& packageId) {
+	return root / "var/db/xenz/provided" / packageId;
+}
+
+// A package is satisfied when its installed manifest exists or when a marker
+// records that the package is provided by the build environment.
+bool packageSatisfied(const fs::path& root, const std::string& packageId) {
+	std::error_code ec;
+	return fs::exists(installedManifestPath(root, packageId), ec) ||
+		   fs::exists(providedMarkerPath(root, packageId), ec);
+}
+
 // Returns package ids with dependencies first and the target last.
+// Dependencies that are already installed or provided are skipped.
 std::vector<std::string> resolveInstalOrder(const index::PackageIndex& indexData,
-											const std::string& targetId,
+											const std::string& targetId, const fs::path& root,
 											std::ostream& errors) {
 	std::map<std::string, const index::PackageMetadata*> byId;
 	for (const auto& pkg : indexData.packages)
@@ -206,8 +230,12 @@ std::vector<std::string> resolveInstalOrder(const index::PackageIndex& indexData
 	std::function<bool(const std::string&)> visit = [&](const std::string& id) {
 		if (done.count(id))
 			return true;
+		if (id != targetId && packageSatisfied(root, id)) {
+			done.insert(id);
+			return true;
+		}
 		if (!active.insert(id).second) {
-			errors << "xenz: dependency cycle involving " << id << '\n';
+		errors << "xenz: dependency cycle involving " << id << '\n';
 			return false;
 		}
 		const auto it = byId.find(id);
@@ -341,20 +369,27 @@ int install(const std::vector<std::string>& arguments, std::ostream& output, std
 		return 1;
 	}
 
-	const auto order = resolveInstalOrder(indexData, packageId, errors);
+	std::error_code ec;
+	if (fs::exists(installedManifestPath(root, packageId), ec)) {
+		output << packageId << " is already installed.\n";
+		return 0;
+	}
+
+	const auto order = resolveInstalOrder(indexData, packageId, root, errors);
 	if (order.empty())
 		return 1;
 
 	config::Config settings{};
-	const auto configPath = fs::path("/etc/xenzmil/xenzmil.conf");
+	const auto configPath = configFilePath();
 	if (fs::exists(configPath))
-		settings = config::load(configPath.string());
+		settings = config::load(configPath);
 
 	for (const auto& id : order) {
 		const auto* metadata = findPackage(indexData, id);
 		if (!metadata)
 			throw std::runtime_error("package vanished: " + id);
 		installOne(root, *metadata, settings, output);
+		fs::remove(providedMarkerPath(root, id), ec);
 	}
 	return 0;
 }
@@ -434,7 +469,7 @@ int configRebuild(const std::vector<std::string>& arguments, std::ostream& outpu
 		}
 	}
 
-	const auto config = config::load("/etc/xenzmil/xenzmil.conf");
+	const auto config = config::load(configFilePath());
 	const auto buildEnv =
 		config::resolveBuildEnvironment(config, specificPackage.empty() ? "" : specificPackage);
 
@@ -464,7 +499,7 @@ int configRebuild(const std::vector<std::string>& arguments, std::ostream& outpu
 
 int sync(std::ostream& output, std::ostream& errors) {
 	try {
-		const auto settings = config::load("/etc/xenzmil/xenzmil.conf");
+		const auto settings = config::load(configFilePath());
 		const auto result = repo::sync(settings);
 		output << "Synchronized index and package repositories";
 		if (result.indexCloned || result.packagesCloned)

@@ -34,9 +34,14 @@ xenz pkg --remove <category/package> [--root=<path>]
 `--root=/mnt` installs into a manually mounted target system.
 
 Install reads `var/db/xenz/index/index.yml` under the target root and resolves
-both build and runtime dependencies from the schema 2 dependency lists. Missing
-dependencies and dependency cycles are errors. Packages are installed in
-dependency order, with the target package last.
+both build and runtime dependencies from the schema 2 dependency lists. A
+dependency is satisfied when `var/db/xenz/installed/<category>/<name>` exists
+or when `var/db/xenz/provided/<category>/<name>` marks it as supplied by the
+build environment; satisfied dependencies are skipped and may be absent from
+the index. Missing other dependencies and dependency cycles are errors.
+Packages are installed in dependency order, with the target package last. A
+target package that already has an installed manifest is reported as already
+installed and left unchanged.
 
 For each package, install reads the recipe at
 `var/db/xenz/pkgs/<category>/<name>/pkg_config.yml`, runs `packagepatch apply`
@@ -44,9 +49,11 @@ into a temporary build tree under `var/db/xenz/build`, loads the `build`
 section, and runs `build.steps` then `build.install_steps` with `/bin/sh -c`.
 Build commands use the toolchain and flag environment from
 `/etc/xenzmil/xenzmil.conf` when that file exists; otherwise defaults are used.
-`DESTDIR` points to a staging directory. After the install steps succeed,
-staged files and symlinks are copied into the target root and recorded in
-`var/db/xenz/installed/<category>/<name>`. Staging and build trees are removed.
+Set `XENZ_CONFIG` to read a different configuration file. `DESTDIR` points to a
+staging directory. After the install steps succeed, staged files and symlinks
+are copied into the target root and recorded in
+`var/db/xenz/installed/<category>/<name>`; a provided marker for that package
+is removed. Staging and build trees are removed.
 
 Remove reads that installed file manifest and deletes the recorded files and
 symlinks. A package that is missing from the index or has no installed manifest
@@ -61,7 +68,7 @@ identifiers and unknown options return status 2.
 xenz config --rebuild [--rebuild-specific-package=<category/package>]
 ```
 
-Reads `/etc/xenzmil/xenzmil.conf`, resolves the effective toolchain, flag, and
+Reads `/etc/xenzmil/xenzmil.conf`, or the file named by `XENZ_CONFIG`, resolves the effective toolchain, flag, and
 `USE` environment for the system or for one package override, and writes
 `/etc/xenzmil/build.env` as `KEY=VALUE` lines. A missing or invalid
 configuration returns status 1. Rebuilding packages is not yet wired to this
