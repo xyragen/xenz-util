@@ -268,8 +268,10 @@ void copyTreeToRoot(const fs::path& staging, const fs::path& root,
 	if (!fs::exists(staging, ec))
 		return;
 	for (const auto& entry : fs::recursive_directory_iterator(staging)) {
-		const auto relative = fs::relative(entry.path(), staging, ec);
-		if (ec)
+		// Keep the entry name as staged; resolving symlinks here would map a
+		// link onto its target and overwrite the target file.
+		const auto relative = entry.path().lexically_relative(staging);
+		if (relative.empty() || *relative.begin() == "..")
 			throw std::runtime_error("cannot compute staged path");
 		const auto destination = root / relative;
 		if (entry.is_symlink()) {

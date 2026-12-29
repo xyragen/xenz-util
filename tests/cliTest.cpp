@@ -47,6 +47,7 @@ int main() {
 	const auto packageDir = installRoot / "var/db/xenz/pkgs/sys-apps/demo";
 	const auto installIndexPath = installRoot / "var/db/xenz/index/index.yml";
 	const auto installedFile = installRoot / "usr/share/demo/file.txt";
+	const auto installedLink = installRoot / "usr/share/demo/link.txt";
 
 	std::error_code ec;
 	std::filesystem::remove_all(baseDir, ec);
@@ -161,7 +162,8 @@ int main() {
 				  "  steps: []\n"
 				  "  install_steps:\n"
 				  "    - mkdir -p \"$DESTDIR/usr/share/demo\" && echo hello > "
-				  "\"$DESTDIR/usr/share/demo/file.txt\"\n");
+				  "\"$DESTDIR/usr/share/demo/file.txt\" && ln -s file.txt "
+				  "\"$DESTDIR/usr/share/demo/link.txt\"\n");
 			write(installIndexPath,
 				  "schema: 2\n"
 				  "packages:\n"
@@ -203,6 +205,9 @@ int main() {
 				throw std::runtime_error("package install failed: " + errors.str());
 			if (!std::filesystem::exists(installedFile))
 				throw std::runtime_error("package install did not create installed file");
+			if (!std::filesystem::is_symlink(installedLink) ||
+				std::filesystem::read_symlink(installedLink) != "file.txt")
+				throw std::runtime_error("package install did not preserve symlink");
 
 			{
 				std::ostringstream againOutput;
@@ -223,8 +228,9 @@ int main() {
 					removeOutput, removeErrors);
 				if (removeStatus != 0)
 					throw std::runtime_error("package remove failed: " + removeErrors.str());
-				if (std::filesystem::exists(installedFile))
-					throw std::runtime_error("package remove did not delete installed file");
+				if (std::filesystem::exists(installedFile) ||
+					std::filesystem::exists(installedLink))
+					throw std::runtime_error("package remove did not delete installed files");
 			}
 		}
 #endif
