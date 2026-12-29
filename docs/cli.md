@@ -1,6 +1,9 @@
 # Xenz command line
 
-The first Xenz executable command is package search:
+The `xenz` command implements package search, package installation and removal,
+build environment reconciliation, repository sync, and generation rollback.
+
+## Package search
 
 ```sh
 xenz pkg --search <query>
@@ -20,21 +23,90 @@ be supplied:
 xenz pkg --search nvidia --index-file ./index.yml
 ```
 
-Missing or invalid indexes return status 1. Invalid command syntax returns
-status 2. This binary currently implements package search; the remaining
-commands are added as their complete behaviors are implemented.
+## Package install and remove
 
-Repository synchronization is available as:
+```sh
+xenz pkg --install <category/package> [--root=<path>]
+xenz pkg --remove <category/package> [--root=<path>]
+```
+
+`--root` selects the target root directory. The default is `/`. For example,
+`--root=/mnt` installs into a manually mounted target system.
+
+Install reads `var/db/xenz/index/index.yml` under the target root and resolves
+both build and runtime dependencies from the schema 2 dependency lists. Missing
+dependencies and dependency cycles are errors. Packages are installed in
+dependency order, with the target package last.
+
+For each package, install reads the recipe at
+`var/db/xenz/pkgs/<category>/<name>/pkg_config.yml`, runs `packagepatch apply`
+into a temporary build tree under `var/db/xenz/build`, loads the `build`
+section, and runs `build.steps` then `build.install_steps` with `/bin/sh -c`.
+Build commands use the toolchain and flag environment from
+`/etc/xenzmil/xenzmil.conf` when that file exists; otherwise defaults are used.
+`DESTDIR` points to a staging directory. After the install steps succeed,
+staged files and symlinks are copied into the target root and recorded in
+`var/db/xenz/installed/<category>/<name>`. Staging and build trees are removed.
+
+Remove reads that installed file manifest and deletes the recorded files and
+symlinks. A package that is missing from the index or has no installed manifest
+returns status 1.
+
+Both commands accept `--root=<path>` and `--root <path>`. Invalid package
+identifiers and unknown options return status 2.
+
+## Configuration rebuild
+
+```sh
+xenz config --rebuild [--rebuild-specific-package=<category/package>]
+```
+
+Reads `/etc/xenzmil/xenzmil.conf`, resolves the effective toolchain, flag, and
+`USE` environment for the system or for one package override, and writes
+`/etc/xenzmil/build.env` as `KEY=VALUE` lines. A missing or invalid
+configuration returns status 1. Rebuilding packages is not yet wired to this
+command; it only regenerates the build environment file.
+
+## Repository sync
 
 ```sh
 xenz sync
 ```
 
 It reads `[repos].index` and `[repos].pkgs` from
-`/etc/xenzmil/xenzmil.conf`, then manages clones under `/var/db/xenz/index`
-and `/var/db/xenz/pkgs`. Missing repositories are cloned into a temporary
-sibling and renamed into place. Existing clean clones use `git pull
---ff-only`; uncommitted or untracked local changes are preserved and cause the
-sync to stop. Each repository is updated independently, so the first may have
-advanced if the second update fails. Git's interactive credential prompts are
-disabled for this command.
+`/etc/xenzmil/xenzmil.conf`, then manages clones under `/var/db/xenz/index` and
+`/var/db/xenz/pkgs`. Missing repositories are cloned into a temporary sibling
+and renamed into place. Existing clean clones use `git pull --ff-only`;
+uncommitted or untracked local changes are preserved and cause the sync to
+stop. Each repository is updated independently, so the first may have advanced
+if the second update fails. Git's interactive credential prompts are disabled
+for this command.
+
+## Generations
+
+Generations live under `/var/db/xenz/generations` by default. The environment
+variable `XENZ_GEN_DIR` overrides that path, which is useful for tests.
+
+```sh
+xenz gen --list
+xenz gen --rollback=<N> [--soft|--hard]
+xenz gen --rollback <N> [--soft|--hard]
+```
+
+Each generation `gen-*` is a directory. `--list` prints each generation name,
+`active` or `inactive`, and its recursive file size in bytes. The active name
+is stored in the `current` file.
+
+`--rollback=<N>` counts back `N` generations from the newest and selects that
+directory; a count larger than the available generations selects the oldest.
+The selected generation is copied to `active` through a temporary directory and
+`current` is updated. `--soft` first copies the previous `active` directory to
+`saved-<timestamp>` so the state is kept, and keeps newer generations.
+`--hard` discards newer generation directories after activation. Missing
+generations and missing targets return status 1.
+
+Kernel command line markers, initramfs regeneration, and GRUB menu updates are
+not yet implemented for generations.
+
+Exit codes: 0 on success, 1 on runtime or validation failure, 2 on invalid
+command syntax.

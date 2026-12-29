@@ -12,86 +12,693 @@
 
 #include "config/config.hpp"
 #include "index/packageIndex.hpp"
+#include "pkg/packageConfig.hpp"
+#include "pkg/packagePatch.hpp"
 #include "repo/sync.hpp"
 
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <ctime>
 #include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
 #include <ostream>
 #include <set>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
 
 namespace xenz::cli {
 namespace {
 
+namespace fs = std::filesystem;
+
 int usage(std::ostream& errors) {
-    errors << "usage: xenz pkg --search <query> [--index-file <path>]\n";
-    return 2;
+	errors << "usage: xenz pkg --search <query> [--index-file <path>]\n"
+			  "usage: xenz pkg --install <category/package> [--root=<path>]\n"
+			  "usage: xenz pkg --remove <category/package> [--root=<path>]\n"
+			  "usage: xenz config --rebuild [--rebuild-specific-package=<category/package>]\n"
+			  "usage: xenz sync\n"
+			  "usage: xenz gen --list\n"
+			  "usage: xenz gen --rollback=<N> [--soft|--hard]\n";
+	return 2;
 }
 
-int search(const std::vector<std::string>& arguments, std::ostream& output, std::ostream& errors) {
-    if (arguments.size() < 3 || arguments[2].empty() || arguments[2].starts_with("--"))
-        return usage(errors);
-    const std::string query = arguments[2];
-    std::vector<std::string> indexPaths;
-    for (std::size_t i = 3; i < arguments.size(); ++i) {
-        if (arguments[i] == "--index-file") {
-            if (i + 1 >= arguments.size() || arguments[i + 1].empty())
-                return usage(errors);
-            indexPaths.push_back(arguments[++i]);
-        } else if (arguments[i].starts_with("--index-file=")) {
-            const auto path = arguments[i].substr(std::string_view("--index-file=").size());
-            if (path.empty())
-                return usage(errors);
-            indexPaths.push_back(path);
-        } else {
-            return usage(errors);
-        }
-    }
-    if (indexPaths.empty()) {
-        const auto config = config::load("/etc/xenzmil/xenzmil.conf");
-        if (!config.repos.localIsoPkgs.empty())
-            indexPaths.push_back(
-                (std::filesystem::path(config.repos.localIsoPkgs) / "index.yml").string());
-        indexPaths.push_back("/var/db/xenz/index/index.yml");
-    }
+bool validPackageId(std::string_view id) {
+	const auto slash = id.find('/');
+	if (slash == std::string_view::npos || slash == 0 || slash + 1 >= id.size())
+		return false;
+	if (id.find('/', slash + 1) != std::string_view::npos)
+		return false;
+	return true;
+}
 
-    std::size_t totalMatches = 0;
-    for (const auto& path : indexPaths) {
-        const auto index = index::loadPackageIndex(path);
-        const auto matches = index::searchPackages(index, query);
-        for (const auto* package : matches) {
-            output << package->category << '/' << package->name << '\t' << package->version << '\t'
-                   << package->description << '\n';
-        }
-        totalMatches += matches.size();
-    }
-    if (totalMatches == 0)
-        output << "No packages found.\n";
-    return 0;
+// Parses --root=<path> or --root <path> starting at arguments[start].
+// Returns 2 on success, 2 on usage error with error set, 0 when not found.
+int parseRootOption(const std::vector<std::string>& arguments, std::size_t start,
+					fs::path& root, bool& found, std::string& error) {
+	found = false;
+	for (std::size_t i = start; i < arguments.size(); ++i) {
+		if (arguments[i].starts_with("--root=")) {
+			const auto value = arguments[i].substr(std::string_view("--root=").size());
+			if (value.empty()) {
+				error = "--root requires a path";
+				return 2;
+			}
+			root = value;
+			found = true;
+		} else if (arguments[i] == "--root") {
+			if (i + 1 >= arguments.size() || arguments[i + 1].empty()) {
+				error = "--root requires a path";
+				return 2;
+			}
+			root = arguments[++i];
+			found = true;
+		} else {
+			error = "unknown option: " + arguments[i];
+			return 2;
+		}
+	}
+	return 0;
+}
+
+// Runs one shell command with an explicit environment and working directory.
+// Returns the child exit status.
+int runShellCommand(const std::string& command, const fs::path& workingDirectory,
+					const std::map<std::string, std::string>& environment) {
+	const pid_t child = fork();
+	if (child < 0)
+		throw std::runtime_error("cannot fork");
+	if (child == 0) {
+		if (!workingDirectory.empty() && chdir(workingDirectory.c_str()) != 0)
+			_exit(125);
+		for (const auto& [key, value] : environment)
+			setenv(key.c_str(), value.c_str(), 1);
+		execl("/bin/sh", "/bin/sh", "-c", command.c_str(), static_cast<char*>(nullptr));
+		_exit(127);
+	}
+
+	int status = 0;
+	while (waitpid(child, &status, 0) < 0) {
+		if (errno == EINTR)
+			continue;
+		throw std::runtime_error("cannot wait for child process");
+	}
+	if (WIFEXITED(status))
+		return WEXITSTATUS(status);
+	if (WIFSIGNALED(status))
+		return 128 + WTERMSIG(status);
+	return 1;
+}
+
+void runBuildSteps(const std::string& label, const std::vector<std::string>& steps,
+				   const fs::path& workingDirectory,
+				   const std::map<std::string, std::string>& environment) {
+	std::size_t index = 0;
+	for (const auto& command : steps) {
+		++index;
+		const int status = runShellCommand(command, workingDirectory, environment);
+		if (status != 0)
+			throw std::runtime_error(label + " " + std::to_string(index) + " failed with status " +
+									 std::to_string(status));
+	}
+}
+
+// ---------------------------------------------------------------------------
+// pkg --search
+// ---------------------------------------------------------------------------
+
+int search(const std::vector<std::string>& arguments, std::ostream& output, std::ostream& errors) {
+	if (arguments.size() < 3 || arguments[2].empty() || arguments[2].starts_with("--"))
+		return usage(errors);
+	const std::string query = arguments[2];
+	std::vector<std::string> indexPaths;
+	for (std::size_t i = 3; i < arguments.size(); ++i) {
+		if (arguments[i] == "--index-file") {
+			if (i + 1 >= arguments.size() || arguments[i + 1].empty())
+				return usage(errors);
+			indexPaths.push_back(arguments[++i]);
+		} else if (arguments[i].starts_with("--index-file=")) {
+			const auto path = arguments[i].substr(std::string_view("--index-file=").size());
+			if (path.empty())
+				return usage(errors);
+			indexPaths.push_back(path);
+		} else {
+			return usage(errors);
+		}
+	}
+	if (indexPaths.empty()) {
+		const auto config = config::load("/etc/xenzmil/xenzmil.conf");
+		if (!config.repos.localIsoPkgs.empty())
+			indexPaths.push_back(
+				(fs::path(config.repos.localIsoPkgs) / "index.yml").string());
+		indexPaths.push_back("/var/db/xenz/index/index.yml");
+	}
+
+	std::size_t totalMatches = 0;
+	for (const auto& path : indexPaths) {
+		const auto index = index::loadPackageIndex(path);
+		const auto matches = index::searchPackages(index, query);
+		for (const auto* package : matches) {
+			output << package->category << '/' << package->name << '\t' << package->version << '\t'
+				   << package->description << '\n';
+		}
+		totalMatches += matches.size();
+	}
+	if (totalMatches == 0)
+		output << "No packages found.\n";
+	return 0;
+}
+
+// ---------------------------------------------------------------------------
+// pkg --install / --remove
+// ---------------------------------------------------------------------------
+
+const index::PackageMetadata* findPackage(const index::PackageIndex& indexData,
+										  const std::string& packageId) {
+	for (const auto& pkg : indexData.packages) {
+		if (pkg.category + '/' + pkg.name == packageId)
+			return &pkg;
+	}
+	return nullptr;
+}
+
+// Returns package ids with dependencies first and the target last.
+std::vector<std::string> resolveInstalOrder(const index::PackageIndex& indexData,
+											const std::string& targetId,
+											std::ostream& errors) {
+	std::map<std::string, const index::PackageMetadata*> byId;
+	for (const auto& pkg : indexData.packages)
+		byId[pkg.category + '/' + pkg.name] = &pkg;
+
+	std::vector<std::string> order;
+	std::set<std::string> done;
+	std::set<std::string> active;
+
+	std::function<bool(const std::string&)> visit = [&](const std::string& id) {
+		if (done.count(id))
+			return true;
+		if (!active.insert(id).second) {
+			errors << "xenz: dependency cycle involving " << id << '\n';
+			return false;
+		}
+		const auto it = byId.find(id);
+		if (it == byId.end()) {
+			errors << "xenz: unknown dependency: " << id << '\n';
+			return false;
+		}
+		std::set<std::string> deps(it->second->buildDependencies.begin(),
+								   it->second->buildDependencies.end());
+		deps.insert(it->second->runtimeDependencies.begin(),
+					it->second->runtimeDependencies.end());
+		for (const auto& dep : deps) {
+			if (!visit(dep))
+				return false;
+		}
+		active.erase(id);
+		done.insert(id);
+		order.push_back(id);
+		return true;
+	};
+
+	if (!visit(targetId))
+		return {};
+	return order;
+}
+
+void copyTreeToRoot(const fs::path& staging, const fs::path& root,
+					std::vector<std::string>& installedPaths) {
+	std::error_code ec;
+	if (!fs::exists(staging, ec))
+		return;
+	for (const auto& entry : fs::recursive_directory_iterator(staging)) {
+		const auto relative = fs::relative(entry.path(), staging, ec);
+		if (ec)
+			throw std::runtime_error("cannot compute staged path");
+		const auto destination = root / relative;
+		if (entry.is_symlink()) {
+			fs::create_directories(destination.parent_path(), ec);
+			if (fs::exists(destination, ec) || fs::is_symlink(destination, ec))
+				fs::remove(destination, ec);
+			fs::create_symlink(fs::read_symlink(entry.path()), destination, ec);
+			if (ec)
+				throw std::runtime_error("cannot install symlink " + relative.string() + ": " +
+										 ec.message());
+			installedPaths.push_back(relative.generic_string());
+		} else if (entry.is_directory()) {
+			fs::create_directories(destination, ec);
+			if (ec)
+				throw std::runtime_error("cannot create directory " + relative.string() + ": " +
+										 ec.message());
+		} else {
+			fs::create_directories(destination.parent_path(), ec);
+			fs::copy_file(entry.path(), destination, fs::copy_options::overwrite_existing, ec);
+			if (ec)
+				throw std::runtime_error("cannot install file " + relative.string() + ": " +
+										 ec.message());
+			installedPaths.push_back(relative.generic_string());
+		}
+	}
+}
+
+void installOne(const fs::path& root, const index::PackageMetadata& metadata,
+				const config::Config& settings, std::ostream& output) {
+	const std::string packageId = metadata.category + '/' + metadata.name;
+	const auto packageDir = root / "var/db/xenz/pkgs" / metadata.category / metadata.name;
+	const auto configPath = packageDir / "pkg_config.yml";
+	if (!fs::exists(configPath))
+		throw std::runtime_error("package config not found: " + configPath.string());
+
+	const auto buildBase = root / "var/db/xenz/build" / metadata.category / metadata.name;
+	const auto sourceDir = buildBase / "src";
+	const auto stagingDir = buildBase / "stage";
+	std::error_code ec;
+	fs::remove_all(buildBase, ec);
+	fs::create_directories(sourceDir, ec);
+	fs::create_directories(stagingDir, ec);
+
+	output << "Building " << packageId << "...\n";
+	if (pkg::applyPackagePatch(configPath.string(), sourceDir.string()) != 0)
+		throw std::runtime_error("packagepatch apply failed for " + packageId);
+
+	const auto buildSettings = pkg::loadPackageBuildConfig(configPath.string());
+	const auto buildRoot = sourceDir / buildSettings.workDir;
+	if (!fs::is_directory(buildRoot))
+		throw std::runtime_error("build workdir not found: " + buildRoot.string());
+
+	auto environment = config::resolveBuildEnvironment(settings, packageId, buildSettings.env);
+	environment["DESTDIR"] = stagingDir.string();
+
+	runBuildSteps("build step", buildSettings.steps, buildRoot, environment);
+	runBuildSteps("install step", buildSettings.installSteps, buildRoot, environment);
+
+	std::vector<std::string> installedPaths;
+	copyTreeToRoot(stagingDir, root, installedPaths);
+
+	const auto manifestPath =
+		root / "var/db/xenz/installed" / metadata.category / metadata.name;
+	fs::create_directories(manifestPath.parent_path(), ec);
+	std::ofstream manifest(manifestPath);
+	if (!manifest)
+		throw std::runtime_error("cannot write installed manifest: " + manifestPath.string());
+	for (const auto& path : installedPaths)
+		manifest << path << '\n';
+
+	fs::remove_all(buildBase, ec);
+	output << "Installed " << packageId << " (" << installedPaths.size() << " files).\n";
+}
+
+int install(const std::vector<std::string>& arguments, std::ostream& output, std::ostream& errors) {
+	if (arguments.size() < 3 || arguments[2].empty())
+		return usage(errors);
+
+	fs::path root = "/";
+	bool rootFound = false;
+	std::string optionError;
+	if (parseRootOption(arguments, 3, root, rootFound, optionError) != 0) {
+		errors << "xenz: " << optionError << '\n';
+		return 2;
+	}
+
+	const std::string packageId = arguments[2];
+	if (!validPackageId(packageId)) {
+		errors << "xenz: invalid package identifier: " << packageId << '\n';
+		return 2;
+	}
+
+	const auto indexData =
+		index::loadPackageIndex((root / "var/db/xenz/index/index.yml").string());
+	if (!findPackage(indexData, packageId)) {
+		errors << "xenz: package not found: " << packageId << '\n';
+		return 1;
+	}
+
+	const auto order = resolveInstalOrder(indexData, packageId, errors);
+	if (order.empty())
+		return 1;
+
+	config::Config settings{};
+	const auto configPath = fs::path("/etc/xenzmil/xenzmil.conf");
+	if (fs::exists(configPath))
+		settings = config::load(configPath.string());
+
+	for (const auto& id : order) {
+		const auto* metadata = findPackage(indexData, id);
+		if (!metadata)
+			throw std::runtime_error("package vanished: " + id);
+		installOne(root, *metadata, settings, output);
+	}
+	return 0;
+}
+
+int remove(const std::vector<std::string>& arguments, std::ostream& output, std::ostream& errors) {
+	if (arguments.size() < 3 || arguments[2].empty())
+		return usage(errors);
+
+	fs::path root = "/";
+	bool rootFound = false;
+	std::string optionError;
+	if (parseRootOption(arguments, 3, root, rootFound, optionError) != 0) {
+		errors << "xenz: " << optionError << '\n';
+		return 2;
+	}
+
+	const std::string packageId = arguments[2];
+	if (!validPackageId(packageId)) {
+		errors << "xenz: invalid package identifier: " << packageId << '\n';
+		return 2;
+	}
+
+	const auto indexData =
+		index::loadPackageIndex((root / "var/db/xenz/index/index.yml").string());
+	const auto* target = findPackage(indexData, packageId);
+	if (!target) {
+		errors << "xenz: package not found: " << packageId << '\n';
+		return 1;
+	}
+
+	const auto manifestPath =
+		root / "var/db/xenz/installed" / target->category / target->name;
+	std::ifstream manifest(manifestPath);
+	if (!manifest) {
+		errors << "xenz: package is not installed: " << packageId << '\n';
+		return 1;
+	}
+
+	std::error_code ec;
+	std::size_t removed = 0;
+	std::string relative;
+	while (std::getline(manifest, relative)) {
+		if (relative.empty())
+			continue;
+		const auto path = root / relative;
+		fs::remove(path, ec);
+		if (ec) {
+			errors << "xenz: cannot remove " << path.string() << ": " << ec.message() << '\n';
+			return 1;
+		}
+		++removed;
+	}
+	manifest.close();
+	fs::remove(manifestPath, ec);
+	output << "Removed " << packageId << " (" << removed << " files).\n";
+	return 0;
+}
+
+// ---------------------------------------------------------------------------
+// config --rebuild
+// ---------------------------------------------------------------------------
+
+int configRebuild(const std::vector<std::string>& arguments, std::ostream& output,
+				  std::ostream& errors) {
+	std::string specificPackage;
+	for (std::size_t i = 2; i < arguments.size(); ++i) {
+		if (arguments[i].starts_with("--rebuild-specific-package=")) {
+			const auto value =
+				arguments[i].substr(std::string_view("--rebuild-specific-package=").size());
+			if (value.empty() || !validPackageId(value)) {
+				errors << "xenz: invalid package identifier: " << value << '\n';
+				return 2;
+			}
+			specificPackage = value;
+		} else {
+			return usage(errors);
+		}
+	}
+
+	const auto config = config::load("/etc/xenzmil/xenzmil.conf");
+	const auto buildEnv =
+		config::resolveBuildEnvironment(config, specificPackage.empty() ? "" : specificPackage);
+
+	const auto envPath = "/etc/xenzmil/build.env";
+	std::ofstream envFile(envPath);
+	if (!envFile) {
+		errors << "xenz: cannot write build environment file: " << envPath << '\n';
+		return 1;
+	}
+	for (const auto& [key, value] : buildEnv)
+		envFile << key << '=' << value << '\n';
+	if (!envFile) {
+		errors << "xenz: failed to write build environment file: " << envPath << '\n';
+		return 1;
+	}
+
+	output << "Rebuilt build environment";
+	if (!specificPackage.empty())
+		output << " for " << specificPackage;
+	output << ".\n";
+	return 0;
+}
+
+// ---------------------------------------------------------------------------
+// sync
+// ---------------------------------------------------------------------------
+
+int sync(std::ostream& output, std::ostream& errors) {
+	try {
+		const auto settings = config::load("/etc/xenzmil/xenzmil.conf");
+		const auto result = repo::sync(settings);
+		output << "Synchronized index and package repositories";
+		if (result.indexCloned || result.packagesCloned)
+			output << " (cloned missing repositories)";
+		output << ".\n";
+		return 0;
+	} catch (const std::exception& error) {
+		errors << "xenz: " << error.what() << '\n';
+		return 1;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// gen --list / --rollback
+// ---------------------------------------------------------------------------
+
+fs::path generationRoot() {
+	const char* overridePath = std::getenv("XENZ_GEN_DIR");
+	if (overridePath && *overridePath)
+		return overridePath;
+	return "/var/db/xenz/generations";
+}
+
+std::vector<std::string> listGenerationDirs(const fs::path& genDir) {
+	std::error_code ec;
+	std::vector<std::string> generations;
+	if (!fs::exists(genDir, ec) || ec)
+		return generations;
+	for (const auto& entry : fs::directory_iterator(genDir, ec)) {
+		if (ec)
+			break;
+		if (!entry.is_directory(ec) || ec)
+			continue;
+		const auto name = entry.path().filename().string();
+		if (name != "active" && !name.starts_with("saved-"))
+			generations.push_back(name);
+	}
+	std::sort(generations.begin(), generations.end());
+	return generations;
+}
+
+std::string readCurrentGeneration(const fs::path& genDir) {
+	std::ifstream file(genDir / "current");
+	std::string value;
+	std::getline(file, value);
+	return value;
+}
+
+int genList(std::ostream& output, std::ostream&) {
+	const auto genDir = generationRoot();
+	const auto generations = listGenerationDirs(genDir);
+	if (generations.empty()) {
+		output << "No generations found.\n";
+		return 0;
+	}
+	const auto current = readCurrentGeneration(genDir);
+	for (const auto& name : generations) {
+		std::error_code ec;
+		std::uintmax_t size = 0;
+		for (const auto& entry : fs::recursive_directory_iterator(genDir / name, ec)) {
+			if (ec)
+				break;
+			if (entry.is_regular_file(ec) && !ec)
+				size += entry.file_size(ec);
+		}
+		output << name << '\t' << (name == current ? "active" : "inactive") << '\t' << size
+			   << " bytes\n";
+	}
+	return 0;
+}
+
+int genRollback(const std::vector<std::string>& arguments, std::ostream& output,
+				std::ostream& errors) {
+	int rollbackN = 0;
+	bool haveRollback = false;
+	bool hard = false;
+
+	for (std::size_t i = 1; i < arguments.size(); ++i) {
+		if (arguments[i].starts_with("--rollback=")) {
+			const auto value = arguments[i].substr(std::string_view("--rollback=").size());
+			if (value.empty())
+				return usage(errors);
+			try {
+				rollbackN = std::stoi(value);
+			} catch (const std::exception&) {
+				errors << "xenz: invalid rollback count: " << value << '\n';
+				return 2;
+			}
+			haveRollback = true;
+		} else if (arguments[i] == "--rollback") {
+			if (i + 1 >= arguments.size())
+				return usage(errors);
+			try {
+				rollbackN = std::stoi(arguments[++i]);
+			} catch (const std::exception&) {
+				errors << "xenz: invalid rollback count: " << arguments[i] << '\n';
+				return 2;
+			}
+			haveRollback = true;
+		} else if (arguments[i] == "--hard") {
+			hard = true;
+		} else if (arguments[i] == "--soft") {
+			hard = false;
+		} else {
+			return usage(errors);
+		}
+	}
+
+	if (!haveRollback) {
+		errors << "xenz: --rollback=<N> is required\n";
+		return 2;
+	}
+	if (rollbackN <= 0) {
+		errors << "xenz: rollback count must be positive\n";
+		return 2;
+	}
+
+	const auto genDir = generationRoot();
+	const auto generations = listGenerationDirs(genDir);
+	if (generations.empty()) {
+		errors << "xenz: no generations found\n";
+		return 1;
+	}
+
+	const std::size_t currentIndex = generations.size() - 1;
+	const std::size_t targetIndex = (rollbackN > static_cast<int>(currentIndex))
+										? 0
+										: currentIndex - static_cast<std::size_t>(rollbackN);
+	const std::string targetGen = generations[targetIndex];
+	const auto targetDir = genDir / targetGen;
+	std::error_code ec;
+	if (!fs::is_directory(targetDir, ec)) {
+		errors << "xenz: rollback target not found: " << targetDir.string() << '\n';
+		return 1;
+	}
+
+	const auto activeDir = genDir / "active";
+	const auto stagedDir = genDir / "active.new";
+
+	// Save the active generation before switching when doing a soft rollback.
+	if (!hard && fs::is_directory(activeDir, ec)) {
+		const auto stamp = std::to_string(
+			std::chrono::system_clock::now().time_since_epoch().count());
+		const auto savedDir = genDir / ("saved-" + stamp);
+		fs::copy(activeDir, savedDir, fs::copy_options::recursive, ec);
+		if (ec) {
+			errors << "xenz: cannot save current generation: " << ec.message() << '\n';
+			return 1;
+		}
+	}
+
+	fs::remove_all(stagedDir, ec);
+	fs::copy(targetDir, stagedDir, fs::copy_options::recursive, ec);
+	if (ec) {
+		errors << "xenz: cannot stage rollback target: " << ec.message() << '\n';
+		return 1;
+	}
+	fs::remove_all(activeDir, ec);
+	if (ec) {
+		errors << "xenz: cannot remove active directory: " << ec.message() << '\n';
+		return 1;
+	}
+	fs::rename(stagedDir, activeDir, ec);
+	if (ec) {
+		errors << "xenz: cannot activate rollback target: " << ec.message() << '\n';
+		return 1;
+	}
+
+	if (hard) {
+		for (std::size_t i = targetIndex + 1; i < generations.size(); ++i) {
+			fs::remove_all(genDir / generations[i], ec);
+			if (ec) {
+				errors << "xenz: cannot discard generation " << generations[i] << ": "
+					   << ec.message() << '\n';
+				return 1;
+			}
+		}
+	}
+
+	{
+		std::ofstream currentFile(genDir / "current");
+		if (!currentFile)
+			throw std::runtime_error("cannot write current generation marker");
+		currentFile << targetGen << '\n';
+	}
+
+	output << "Rolled back " << rollbackN << " generation(s) to " << targetGen
+		   << (hard ? " (hard)" : " (soft)") << ".\n";
+	return 0;
 }
 
 } // namespace
 
 int run(const std::vector<std::string>& arguments, std::ostream& output, std::ostream& errors) {
-    try {
-        if (arguments.size() == 1 && arguments[0] == "sync") {
-            const auto settings = config::load("/etc/xenzmil/xenzmil.conf");
-            const auto result = repo::sync(settings);
-            output << "Synchronized index and package repositories";
-            if (result.indexCloned || result.packagesCloned)
-                output << " (cloned missing repositories)";
-            output << ".\n";
-            return 0;
-        }
-        if (arguments.size() < 2 || arguments[0] != "pkg")
-            return usage(errors);
-        if (arguments[1] != "--search")
-            return usage(errors);
-        return search(arguments, output, errors);
-    } catch (const std::exception& error) {
-        errors << "xenz: " << error.what() << '\n';
-        return 1;
-    }
+	try {
+		if (arguments.empty())
+			return usage(errors);
+
+		if (arguments[0] == "pkg") {
+			if (arguments.size() < 2)
+				return usage(errors);
+			if (arguments[1] == "--search")
+				return search(arguments, output, errors);
+			if (arguments[1] == "--install")
+				return install(arguments, output, errors);
+			if (arguments[1] == "--remove")
+				return remove(arguments, output, errors);
+			return usage(errors);
+		}
+
+		if (arguments[0] == "config") {
+			if (arguments.size() < 2 || arguments[1] != "--rebuild")
+				return usage(errors);
+			return configRebuild(arguments, output, errors);
+		}
+
+		if (arguments[0] == "sync")
+			return sync(output, errors);
+
+		if (arguments[0] == "gen") {
+			if (arguments.size() < 2)
+				return usage(errors);
+			if (arguments[1] == "--list")
+				return genList(output, errors);
+			if (arguments[1] == "--rollback" || arguments[1].starts_with("--rollback="))
+				return genRollback(arguments, output, errors);
+			return usage(errors);
+		}
+
+		return usage(errors);
+	} catch (const std::exception& error) {
+		errors << "xenz: " << error.what() << '\n';
+		return 1;
+	}
 }
 
 } // namespace xenz::cli

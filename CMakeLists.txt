@@ -39,7 +39,7 @@ target_compile_options(xenzIndex PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(xenzCli src/cli/cli.cpp)
 target_include_directories(xenzCli PUBLIC src)
-target_link_libraries(xenzCli PUBLIC xenzConfig xenzIndex)
+target_link_libraries(xenzCli PUBLIC xenzConfig xenzIndex xenzPackageConfig xenzPackagePatch)
 target_compile_options(xenzCli PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(xenzRepoSync src/repo/sync.cpp)
@@ -73,6 +73,10 @@ if(BUILD_TESTING)
     add_executable(cliTest tests/cliTest.cpp)
     target_link_libraries(cliTest PRIVATE xenzCli)
     target_compile_options(cliTest PRIVATE -Wall -Wextra -Wpedantic)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/../pakpatch/bin/packagepatch")
+        target_compile_definitions(cliTest PRIVATE
+            XENZ_PACKAGEPATCH_DIR="${CMAKE_SOURCE_DIR}/../pakpatch/bin")
+    endif()
     add_test(NAME cliTest COMMAND cliTest)
 
     add_executable(repoSyncTest tests/repoSyncTest.cpp)

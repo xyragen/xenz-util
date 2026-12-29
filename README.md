@@ -23,10 +23,14 @@ YAML indexes. `--index-file <path>` can be repeated for development.
 `xenz sync` reads repository URLs from `/etc/xenzmil/xenzmil.conf` and
 fast-forwards clean index and package clones under `/var/db/xenz`.
 
-The package configuration parser, dependency metadata, toolchain resolver, and
-packagepatch `apply` runner are implemented as library components. Full package
-installation, build chroots, generations, and ISO integration are still in
-progress; the command does not claim those operations yet.
+`xenz pkg --install` and `xenz pkg --remove` resolve schema 2 dependencies, run
+`packagepatch apply` plus the recipe build and install steps into a staged
+`DESTDIR`, install staged files into the target root, and track installed
+files for removal. `xenz config --rebuild` writes the resolved build
+environment to `/etc/xenzmil/build.env`. `xenz gen --list` and `xenz gen
+--rollback` manage directory-based generations under `/var/db/xenz/generations`.
+Build chroots, package archives, kernel and GRUB generation integration, and
+ISO wiring are still in progress; see `docs/cli.md` for exact behavior.
 
 See `docs/cli.md`, `docs/configuration.md`, and `docs/package-index.md` for the
 current command and metadata behavior.
