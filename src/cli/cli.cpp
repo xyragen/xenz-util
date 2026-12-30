@@ -249,10 +249,16 @@ int search(const std::vector<std::string>& arguments, std::ostream& output, std:
 	}
 	if (indexPaths.empty()) {
 		const auto config = config::load(configFilePath());
-		if (!config.repos.localIsoPkgs.empty())
+		const fs::path syncedIndex("/var/db/xenz/index/index.yml");
+		std::error_code indexEc;
+		if (fs::exists(syncedIndex, indexEc)) {
+			indexPaths.push_back(syncedIndex.string());
+		} else if (!config.repos.localIsoPkgs.empty()) {
 			indexPaths.push_back(
 				(fs::path(config.repos.localIsoPkgs) / "index.yml").string());
-		indexPaths.push_back("/var/db/xenz/index/index.yml");
+		} else {
+			indexPaths.push_back(syncedIndex.string());
+		}
 	}
 
 	std::size_t totalMatches = 0;
@@ -297,18 +303,52 @@ fs::path buildEnvSnapshotPath(const fs::path& root, const std::string& packageId
 
 // Selects the recipe directory for a package. A recipe in the configured
 // local overlay takes precedence over the recipe stored under the target root.
+// A synced repository checkout is used when present; the ISO snapshot under
+// local_iso_pkgs is the fallback before the first sync.
 fs::path recipeDirectory(const fs::path& root, const config::Config& settings,
 						 const std::string& category, const std::string& name) {
+	std::error_code ec;
 	if (!settings.repos.localOverlay.empty()) {
 		const fs::path overlay(settings.repos.localOverlay);
 		if (hasParentTraversal(overlay))
 			throw std::runtime_error("local_overlay path must not contain ..");
 		const auto candidate = overlay / category / name;
-		std::error_code ec;
 		if (fs::exists(candidate / "pkg_config.yml", ec))
 			return candidate;
 	}
-	return root / "var/db/xenz/pkgs" / category / name;
+	const auto rootRecipe = root / "var/db/xenz/pkgs" / category / name;
+	if (fs::exists(rootRecipe / "pkg_config.yml", ec))
+		return rootRecipe;
+	if (!settings.repos.localIsoPkgs.empty()) {
+		const fs::path localIso(settings.repos.localIsoPkgs);
+		if (hasParentTraversal(localIso))
+			throw std::runtime_error("local_iso_pkgs path must not contain ..");
+		const auto candidate = localIso / category / name;
+		if (fs::exists(candidate / "pkg_config.yml", ec))
+			return candidate;
+	}
+	const auto rootCacheRecipe = root / "var/cache/xenz/pkgs" / category / name;
+	if (fs::exists(rootCacheRecipe / "pkg_config.yml", ec))
+		return rootCacheRecipe;
+	return rootRecipe;
+}
+
+// Selects the package index for a target root. A synced repository index wins;
+// the ISO snapshot is used until the first sync.
+fs::path packageIndexPath(const fs::path& root, const config::Config& settings) {
+	std::error_code ec;
+	const auto synced = root / "var/db/xenz/index/index.yml";
+	if (fs::exists(synced, ec))
+		return synced;
+	if (!settings.repos.localIsoPkgs.empty()) {
+		const auto configured = fs::path(settings.repos.localIsoPkgs) / "index.yml";
+		if (fs::exists(configured, ec))
+			return configured;
+		const auto cached = root / "var/cache/xenz/pkgs/index.yml";
+		if (fs::exists(cached, ec))
+			return cached;
+	}
+	return synced;
 }
 
 void writeBuildEnvSnapshot(const fs::path& path,
@@ -528,8 +568,13 @@ int install(const std::vector<std::string>& arguments, std::ostream& output, std
 		return 2;
 	}
 
-	const auto indexData =
-		index::loadPackageIndex((root / "var/db/xenz/index/index.yml").string());
+	config::Config settings{};
+	const auto configPath = configFilePath();
+	if (fs::exists(configPath))
+		settings = config::load(configPath);
+
+	const auto indexData = index::loadPackageIndex(
+		packageIndexPath(root, settings).string());
 	if (!findPackage(indexData, packageId)) {
 		errors << "xenz: package not found: " << packageId << '\n';
 		return 1;
@@ -549,11 +594,6 @@ int install(const std::vector<std::string>& arguments, std::ostream& output, std
 	const auto order = resolveInstalOrder(indexData, packageId, root, errors);
 	if (order.empty())
 		return 1;
-
-	config::Config settings{};
-	const auto configPath = configFilePath();
-	if (fs::exists(configPath))
-		settings = config::load(configPath);
 
 	for (const auto& id : order) {
 		const auto* metadata = findPackage(indexData, id);
@@ -583,8 +623,12 @@ int remove(const std::vector<std::string>& arguments, std::ostream& output, std:
 		return 2;
 	}
 
-	const auto indexData =
-		index::loadPackageIndex((root / "var/db/xenz/index/index.yml").string());
+	config::Config settings{};
+	const auto configPath = configFilePath();
+	if (fs::exists(configPath))
+		settings = config::load(configPath);
+	const auto indexData = index::loadPackageIndex(
+		packageIndexPath(root, settings).string());
 	const auto* target = findPackage(indexData, packageId);
 	if (!target) {
 		errors << "xenz: package not found: " << packageId << '\n';
@@ -720,7 +764,7 @@ int configRebuild(const std::vector<std::string>& arguments, std::ostream& outpu
 	std::size_t rebuilt = 0;
 	if (!packages.empty()) {
 		const auto indexData =
-			index::loadPackageIndex((root / "var/db/xenz/index/index.yml").string());
+			index::loadPackageIndex(packageIndexPath(root, config).string());
 		for (const auto& packageId : packages) {
 			const auto* metadata = findPackage(indexData, packageId);
 			if (!metadata)

@@ -9,9 +9,10 @@ build environment reconciliation, repository sync, and generation rollback.
 xenz pkg --search <query>
 ```
 
-By default it reads the optional local ISO index at the configured
-`[repos].local_iso_pkgs/index.yml`, then the synced index at
-`/var/db/xenz/index/index.yml`. Each matching package is printed as
+By default it reads the synced index at `/var/db/xenz/index/index.yml` when
+that file exists, otherwise the configured local ISO index at
+`[repos].local_iso_pkgs/index.yml`. Only one default index is searched, so a
+package is not printed twice. Each matching package is printed as
 `category/name`, version, and description separated by tabs. Search is an
 ASCII case-insensitive substring match across category, package name, version,
 and description. A query with no matches prints `No packages found.`.
@@ -33,8 +34,11 @@ xenz pkg --remove <category/package> [--root=<path>]
 `--root` selects the target root directory. The default is `/`. For example,
 `--root=/mnt/xenzmil` installs into a manually mounted target system.
 
-Install reads `var/db/xenz/index/index.yml` under the target root and resolves
-both build and runtime dependencies from the schema 2 dependency lists. A
+Install reads `var/db/xenz/index/index.yml` under the target root when it
+exists, otherwise the configured local ISO index at
+`[repos].local_iso_pkgs/index.yml` or `var/cache/xenz/pkgs/index.yml` under
+the target root. It resolves both build and runtime dependencies from the
+schema 2 dependency lists. A
 dependency is satisfied when `var/db/xenz/installed/<category>/<name>` exists
 or when `var/db/xenz/provided/<category>/<name>` marks it as supplied by the
 build environment; satisfied dependencies are skipped and may be absent from
@@ -46,7 +50,10 @@ installed and left unchanged.
 For each package, install reads the recipe at
 `var/db/xenz/pkgs/<category>/<name>/pkg_config.yml`. When `[repos].local_overlay`
 is set and contains `<category>/<name>/pkg_config.yml`, that recipe replaces the
-recipe under the target root. Invalid overlay paths that contain `..` are
+recipe under the target root. If the recipe is not present under the target
+root, install falls back to `[repos].local_iso_pkgs` and then to
+`var/cache/xenz/pkgs` under the target root, so the live image works before the
+first sync. Invalid overlay paths that contain `..` are
 rejected. Install runs `packagepatch apply`
 into a temporary build tree under `var/db/xenz/build`, loads the `build`
 section, and runs `build.steps` then `build.install_steps` with `/bin/sh -c`.
