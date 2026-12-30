@@ -118,12 +118,31 @@ int main() {
 			if (status != 1)
 				throw std::runtime_error("remove missing package was not a runtime error");
 		}
+				{
+			std::ostringstream output;
+			std::ostringstream errors;
+			const int status = xenz::cli::run(
+				{"pkg", "--remove", "invalidid"}, output, errors);
+			if (status != 2)
+				throw std::runtime_error("remove invalid id was not a usage error");
+		}
 		{
 			std::ostringstream output;
 			std::ostringstream errors;
-			const int status = xenz::cli::run({"pkg", "--remove", "invalidid"}, output, errors);
+			const int status = xenz::cli::run({"pkg", "--remove", "sys-apps/demo", "--chroot"},
+											  output, errors);
 			if (status != 2)
-				throw std::runtime_error("remove invalid id was not a usage error");
+				throw std::runtime_error("remove --chroot was not a usage error");
+		}
+		if (geteuid() != 0) {
+			std::ostringstream output;
+			std::ostringstream errors;
+			const int status = xenz::cli::run(
+				{"pkg", "--install", "nonexistent/pkg", "--root", installRoot.string(),
+				 "--chroot"},
+				output, errors);
+			if (status != 1)
+				throw std::runtime_error("--chroot without root was not a runtime error");
 		}
 
 #ifdef XENZ_PACKAGEPATCH_DIR

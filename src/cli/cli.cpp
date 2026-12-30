@@ -27,10 +27,13 @@
 #include <map>
 #include <ostream>
 #include <set>
+#include <sched.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -50,9 +53,9 @@ std::string configFilePath() {
 
 int usage(std::ostream& errors) {
 	errors << "usage: xenz pkg --search <query> [--index-file <path>]\n"
-			  "usage: xenz pkg --install <category/package> [--root=<path>]\n"
+			  "usage: xenz pkg --install <category/package> [--root=<path>] [--chroot]\n"
 			  "usage: xenz pkg --remove <category/package> [--root=<path>]\n"
-			  "usage: xenz config --rebuild [--rebuild-specific-package=<category/package>]\n"
+			  "usage: xenz config --rebuild [--rebuild-specific-package=<category/package>] [--chroot]\n"
 			  "usage: xenz sync\n"
 			  "usage: xenz gen --list\n"
 			  "usage: xenz gen --create\n"
@@ -80,7 +83,8 @@ bool validPackageId(std::string_view id) {
 // Parses --root=<path> or --root <path> starting at arguments[start].
 // Returns 2 on success, 2 on usage error with error set, 0 when not found.
 int parseRootOption(const std::vector<std::string>& arguments, std::size_t start,
-					fs::path& root, bool& found, std::string& error) {
+					fs::path& root, bool& found, std::string& error,
+					bool* chrootOption = nullptr) {
 	found = false;
 	for (std::size_t i = start; i < arguments.size(); ++i) {
 		if (arguments[i].starts_with("--root=")) {
@@ -98,6 +102,8 @@ int parseRootOption(const std::vector<std::string>& arguments, std::size_t start
 			}
 			root = arguments[++i];
 			found = true;
+		} else if (arguments[i] == "--chroot" && chrootOption) {
+			*chrootOption = true;
 		} else {
 			error = "unknown option: " + arguments[i];
 			return 2;
@@ -135,13 +141,83 @@ int runShellCommand(const std::string& command, const fs::path& workingDirectory
 	return 1;
 }
 
+// Runs one shell command inside a private mount namespace with the target root
+// as the chroot. Host /dev, /proc, and /sys are bind mounted for the build.
+// Returns the child exit status.
+int runChrootShellCommand(const std::string& command, const fs::path& root,
+						  const fs::path& workingDirectoryInChroot,
+						  const std::map<std::string, std::string>& environment) {
+	const pid_t child = fork();
+	if (child < 0)
+		throw std::runtime_error("cannot fork");
+	if (child == 0) {
+		if (unshare(CLONE_NEWNS) != 0)
+			_exit(125);
+		mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr);
+		static const char* const mounts[] = {"/dev", "/proc", "/sys"};
+		for (const char* source : mounts) {
+			const auto target = root / (source + 1);
+			::mkdir(target.c_str(), 0755);
+			if (mount(source, target.c_str(), nullptr, MS_BIND | MS_REC, nullptr) != 0)
+				_exit(125);
+		}
+		if (chdir(root.c_str()) != 0 || chroot(".") != 0 || chdir("/") != 0)
+			_exit(125);
+		::mkdir("/tmp", 0755);
+		if (!workingDirectoryInChroot.empty() &&
+			chdir(workingDirectoryInChroot.c_str()) != 0)
+			_exit(125);
+		setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+		setenv("HOME", "/root", 1);
+		setenv("TMPDIR", "/tmp", 1);
+		for (const auto& [key, value] : environment)
+			setenv(key.c_str(), value.c_str(), 1);
+		execl("/bin/sh", "/bin/sh", "-c", command.c_str(), static_cast<char*>(nullptr));
+		_exit(127);
+	}
+
+	int status = 0;
+	while (waitpid(child, &status, 0) < 0) {
+		if (errno == EINTR)
+			continue;
+		throw std::runtime_error("cannot wait for child process");
+	}
+	if (WIFEXITED(status))
+		return WEXITSTATUS(status);
+	if (WIFSIGNALED(status))
+		return 128 + WTERMSIG(status);
+	return 1;
+}
+
+void verifyChrootRoot(const fs::path& root) {
+	if (geteuid() != 0)
+		throw std::runtime_error("--chroot requires root privileges");
+	std::error_code ec;
+	if (!fs::is_directory(root, ec))
+		throw std::runtime_error("--chroot target root is not a directory: " + root.string());
+	const auto shell = root / "usr/bin/sh";
+	const auto fallbackShell = root / "bin/sh";
+	if (!fs::exists(shell, ec) && !fs::exists(fallbackShell, ec))
+		throw std::runtime_error("--chroot target root has no /bin/sh or /usr/bin/sh");
+}
+
 void runBuildSteps(const std::string& label, const std::vector<std::string>& steps,
 				   const fs::path& workingDirectory,
-				   const std::map<std::string, std::string>& environment) {
+				   const std::map<std::string, std::string>& environment,
+				   const fs::path& chrootRoot = {}) {
 	std::size_t index = 0;
 	for (const auto& command : steps) {
 		++index;
-		const int status = runShellCommand(command, workingDirectory, environment);
+		int status = 0;
+		if (chrootRoot.empty()) {
+			status = runShellCommand(command, workingDirectory, environment);
+		} else {
+			const auto relative = workingDirectory.lexically_relative(chrootRoot);
+			if (relative.empty() || *relative.begin() == "..")
+				throw std::runtime_error("build workdir is outside the chroot root");
+			status = runChrootShellCommand(command, chrootRoot, fs::path("/") / relative,
+										   environment);
+		}
 		if (status != 0)
 			throw std::runtime_error(label + " " + std::to_string(index) + " failed with status " +
 									 std::to_string(status));
@@ -370,7 +446,7 @@ void copyTreeToRoot(const fs::path& staging, const fs::path& root,
 }
 
 void installOne(const fs::path& root, const index::PackageMetadata& metadata,
-				const config::Config& settings, std::ostream& output) {
+				const config::Config& settings, std::ostream& output, bool useChroot = false) {
 	const std::string packageId = metadata.category + '/' + metadata.name;
 	const auto packageDir =
 		recipeDirectory(root, settings, metadata.category, metadata.name);
@@ -395,13 +471,26 @@ void installOne(const fs::path& root, const index::PackageMetadata& metadata,
 	if (!fs::is_directory(buildRoot))
 		throw std::runtime_error("build workdir not found: " + buildRoot.string());
 
+	fs::path chrootRoot;
+	if (useChroot) {
+		chrootRoot = fs::weakly_canonical(root);
+		verifyChrootRoot(chrootRoot);
+	}
+
 	const auto buildEnvironment =
 		config::resolveBuildEnvironment(settings, packageId, buildSettings.env);
 	auto environment = buildEnvironment;
-	environment["DESTDIR"] = stagingDir.string();
+	if (chrootRoot.empty()) {
+		environment["DESTDIR"] = stagingDir.string();
+	} else {
+		const auto relativeStaging = stagingDir.lexically_relative(chrootRoot);
+		if (relativeStaging.empty() || *relativeStaging.begin() == "..")
+			throw std::runtime_error("staging directory is outside the chroot root");
+		environment["DESTDIR"] = (fs::path("/") / relativeStaging).string();
+	}
 
-	runBuildSteps("build step", buildSettings.steps, buildRoot, environment);
-	runBuildSteps("install step", buildSettings.installSteps, buildRoot, environment);
+	runBuildSteps("build step", buildSettings.steps, buildRoot, environment, chrootRoot);
+	runBuildSteps("install step", buildSettings.installSteps, buildRoot, environment, chrootRoot);
 
 	std::vector<std::string> installedPaths;
 	copyTreeToRoot(stagingDir, root, installedPaths);
@@ -426,8 +515,9 @@ int install(const std::vector<std::string>& arguments, std::ostream& output, std
 
 	fs::path root = "/";
 	bool rootFound = false;
+	bool useChroot = false;
 	std::string optionError;
-	if (parseRootOption(arguments, 3, root, rootFound, optionError) != 0) {
+	if (parseRootOption(arguments, 3, root, rootFound, optionError, &useChroot) != 0) {
 		errors << "xenz: " << optionError << '\n';
 		return 2;
 	}
@@ -451,6 +541,11 @@ int install(const std::vector<std::string>& arguments, std::ostream& output, std
 		return 0;
 	}
 
+	if (useChroot) {
+		const auto chrootRoot = fs::weakly_canonical(root);
+		verifyChrootRoot(chrootRoot);
+	}
+
 	const auto order = resolveInstalOrder(indexData, packageId, root, errors);
 	if (order.empty())
 		return 1;
@@ -464,7 +559,7 @@ int install(const std::vector<std::string>& arguments, std::ostream& output, std
 		const auto* metadata = findPackage(indexData, id);
 		if (!metadata)
 			throw std::runtime_error("package vanished: " + id);
-		installOne(root, *metadata, settings, output);
+		installOne(root, *metadata, settings, output, useChroot);
 		fs::remove(providedMarkerPath(root, id), ec);
 	}
 	return 0;
@@ -527,10 +622,11 @@ int remove(const std::vector<std::string>& arguments, std::ostream& output, std:
 
 // Reinstall one package while keeping the old files until the new build succeeds.
 void rebuildInstalledPackage(const fs::path& root, const index::PackageMetadata& metadata,
-							 const config::Config& settings, std::ostream& output) {
+							 const config::Config& settings, std::ostream& output,
+							 bool useChroot = false) {
 	const std::string packageId = metadata.category + '/' + metadata.name;
 	const auto oldPaths = readManifestPaths(installedManifestPath(root, packageId));
-	installOne(root, metadata, settings, output);
+	installOne(root, metadata, settings, output, useChroot);
 	const auto newPaths = readManifestPaths(installedManifestPath(root, packageId));
 	const std::set<std::string> kept(newPaths.begin(), newPaths.end());
 	std::error_code ec;
@@ -570,8 +666,11 @@ std::vector<std::string> installedPackageIds(const fs::path& root) {
 int configRebuild(const std::vector<std::string>& arguments, std::ostream& output,
 				  std::ostream& errors) {
 	std::string specificPackage;
+	bool useChroot = false;
 	for (std::size_t i = 2; i < arguments.size(); ++i) {
-		if (arguments[i].starts_with("--rebuild-specific-package=")) {
+		if (arguments[i] == "--chroot") {
+			useChroot = true;
+		} else if (arguments[i].starts_with("--rebuild-specific-package=")) {
 			const auto value =
 				arguments[i].substr(std::string_view("--rebuild-specific-package=").size());
 			if (value.empty() || !validPackageId(value)) {
@@ -639,7 +738,7 @@ int configRebuild(const std::vector<std::string>& arguments, std::ostream& outpu
 			const bool changed = oldSnapshot != resolved;
 			if (!changed && specificPackage.empty())
 				continue;
-			rebuildInstalledPackage(root, *metadata, config, output);
+			rebuildInstalledPackage(root, *metadata, config, output, useChroot);
 			++rebuilt;
 		}
 	}

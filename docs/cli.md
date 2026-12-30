@@ -26,7 +26,7 @@ xenz pkg --search nvidia --index-file ./index.yml
 ## Package install and remove
 
 ```sh
-xenz pkg --install <category/package> [--root=<path>]
+xenz pkg --install <category/package> [--root=<path>] [--chroot]
 xenz pkg --remove <category/package> [--root=<path>]
 ```
 
@@ -64,6 +64,16 @@ returns status 1.
 
 Both commands accept `--root=<path>` and `--root <path>`. Invalid package
 identifiers and unknown options return status 2.
+
+`--chroot` runs `build.steps` and `install.steps` inside a chroot of the
+target root instead of on the host. It requires root privileges and a target
+root with `/bin/sh` or `/usr/bin/sh`. The build uses a private mount namespace;
+host `/dev`, `/proc`, and `/sys` are bind mounted inside the chroot, and
+`DESTDIR` is the staged directory path inside the chroot. The target root's
+own compiler and tools are used because the host filesystem is not visible.
+Missing privileges or a missing shell return status 1. Source preparation with
+`packagepatch` still runs on the host. `xenz config --rebuild --chroot` uses
+the same chroot build path for rebuilt packages.
 
 ## Configuration rebuild
 

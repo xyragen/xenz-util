@@ -26,7 +26,9 @@ fast-forwards clean index and package clones under `/var/db/xenz`.
 `xenz pkg --install` and `xenz pkg --remove` resolve schema 2 dependencies, run
 `packagepatch apply` plus the recipe build and install steps into a staged
 `DESTDIR`, install staged files into the target root, and track installed
-files for removal. Recipes in the configured `[repos].local_overlay` override
+files for removal. With `--chroot`, build and install steps run inside a
+private mount namespace chrooted to the target root, so the target compiler
+and libraries are used. Recipes in the configured `[repos].local_overlay` override
 recipes under the target root. `xenz config --rebuild` writes the resolved
 build environment to `/etc/xenzmil/build.env`. `xenz gen --create`, `xenz gen
 --list`, and `xenz gen --rollback` manage generations under
