@@ -55,8 +55,7 @@ int usage(std::ostream& errors) {
 			  "usage: xenz config --rebuild [--rebuild-specific-package=<category/package>]\n"
 			  "usage: xenz sync\n"
 			  "usage: xenz gen --list\n"
-			  "usage: xenz gen --rollback=<N> [--soft|--hard]\n"
-			  "usage: xenz gen --create\n";
+			  "usage: xenz gen --rollback=<N> [--soft|--hard]\n";
 	return 2;
 }
 
@@ -622,53 +621,6 @@ int configRebuild(const std::vector<std::string>& arguments, std::ostream& outpu
 	if (!specificPackage.empty())
 		output << " for " << specificPackage;
 	output << " (" << rebuilt << " packages).\n";
-	return 0;
-}
-
-// ---------------------------------------------------------------------------
-// pkg --search (with --index-file support)
-// ---------------------------------------------------------------------------
-
-int searchWithIndex(const std::vector<std::string>& arguments, std::ostream& output,
-					std::ostream& errors) {
-	if (arguments.size() < 3 || arguments[2].empty() || arguments[2].starts_with("--"))
-		return usage(errors);
-	const std::string query = arguments[2];
-	std::vector<std::string> indexPaths;
-	for (std::size_t i = 3; i < arguments.size(); ++i) {
-		if (arguments[i] == "--index-file") {
-			if (i + 1 >= arguments.size() || arguments[i + 1].empty())
-				return usage(errors);
-			indexPaths.push_back(arguments[++i]);
-		} else if (arguments[i].starts_with("--index-file=")) {
-			const auto path = arguments[i].substr(std::string_view("--index-file=").size());
-			if (path.empty())
-				return usage(errors);
-			indexPaths.push_back(path);
-		} else {
-			return usage(errors);
-		}
-	}
-	if (indexPaths.empty()) {
-		const auto config = config::load(configFilePath());
-		if (!config.repos.localIsoPkgs.empty())
-			indexPaths.push_back(
-				(fs::path(config.repos.localIsoPkgs) / "index.yml").string());
-		indexPaths.push_back("/var/db/xenz/index/index.yml");
-	}
-
-	std::size_t totalMatches = 0;
-	for (const auto& path : indexPaths) {
-		const auto index = index::loadPackageIndex(path);
-		const auto matches = index::searchPackages(index, query);
-		for (const auto* package : matches) {
-			output << package->category << '/' << package->name << '\t' << package->version << '\t'
-				  << package->description << '\n';
-		}
-		totalMatches += matches.size();
-	}
-	if (totalMatches == 0)
-		output << "No packages found.\n";
 	return 0;
 }
 
