@@ -75,13 +75,17 @@ struct Config {
     std::map<std::string, PackageOverride> packages;
 };
 
-// Parses the supported xenzmil.conf subset and validates section keys, values,
+// Parses the supported xenz.conf subset and validates section keys, values,
 // package names, and cross-field constraints. Errors include the source label
 // and line number where possible.
-Config parse(std::string_view text, std::string_view source = "xenzmil.conf");
+Config parse(std::string_view text, std::string_view source = "xenz.conf");
 
 // Reads a configuration file and applies the same validation as parse().
 Config load(const std::string& path);
+
+// Applies shell-style build settings from make.conf on top of a parsed config.
+void applyMakeConf(Config& config, std::string_view text,
+                   std::string_view source = "make.conf");
 
 // Resolves package-specific toolchain settings over global settings, then
 // overlays those authoritative values on package build.env entries.

@@ -268,7 +268,7 @@ int main() {
 				std::getline(installedContent, line);
 				if (line != "-O3")
 					throw std::runtime_error("config --rebuild did not rebuild package with new CFLAGS");
-				std::ifstream envFile(installRoot / "etc/xenzmil/build.env");
+				std::ifstream envFile(installRoot / "etc/xenz/build/build.env");
 				std::ostringstream envContents;
 				envContents << envFile.rdbuf();
 				if (envContents.str().find("CFLAGS=-O3") == std::string::npos)

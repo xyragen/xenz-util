@@ -362,6 +362,114 @@ Config parse(std::string_view text, std::string_view source) {
     return result;
 }
 
+void applyMakeConf(Config& result, std::string_view text, std::string_view source) {
+    std::size_t lineNumber = 0;
+    std::size_t offset = 0;
+    while (offset <= text.size()) {
+        ++lineNumber;
+        const auto end = text.find('\n', offset);
+        const auto raw = text.substr(offset, end == std::string_view::npos ? text.size() - offset
+                                                                           : end - offset);
+        offset = end == std::string_view::npos ? text.size() + 1 : end + 1;
+        const auto line = withoutComment(raw);
+        if (line.empty())
+            continue;
+
+        const auto equals = line.find('=');
+        if (equals == std::string::npos)
+            fail(source, lineNumber, "expected KEY=VALUE");
+        const auto key = trim(std::string_view(line).substr(0, equals));
+        const auto rawValue = trim(std::string_view(line).substr(equals + 1));
+        if (key.empty())
+            fail(source, lineNumber, "empty key");
+        if (rawValue.empty())
+            fail(source, lineNumber, "empty value for " + key);
+
+        std::string value;
+        if (rawValue.front() == '"') {
+            if (rawValue.size() < 2 || rawValue.back() != '"')
+                fail(source, lineNumber, "unterminated double quoted string");
+            value = parseString(rawValue, source, lineNumber);
+        } else if (rawValue.front() == '\'') {
+            if (rawValue.size() < 2 || rawValue.back() != '\'')
+                fail(source, lineNumber, "unterminated single quoted string");
+            value = std::string(rawValue.substr(1, rawValue.size() - 2));
+        } else {
+            value = std::string(rawValue);
+        }
+
+        auto stringValue = [&](std::string& target) { target = value; };
+        auto boolValue = [&](bool& target) {
+            if (value == "true" || value == "yes" || value == "1")
+                target = true;
+            else if (value == "false" || value == "no" || value == "0")
+                target = false;
+            else
+                fail(source, lineNumber, "expected true or false for " + key);
+        };
+        if (key == "CC")
+            stringValue(result.toolchain.cc);
+        else if (key == "CXX")
+            stringValue(result.toolchain.cxx);
+        else if (key == "LD")
+            stringValue(result.toolchain.linker);
+        else if (key == "MARCH")
+            stringValue(result.toolchain.march);
+        else if (key == "CFLAGS")
+            stringValue(result.toolchain.cflags);
+        else if (key == "CXXFLAGS")
+            stringValue(result.toolchain.cxxflags);
+        else if (key == "LDFLAGS")
+            stringValue(result.toolchain.ldflags);
+        else if (key == "LTO")
+            boolValue(result.toolchain.lto);
+        else if (key == "MAKEOPTS") {
+            std::istringstream tokens(value);
+            std::string token;
+            std::string next;
+            while (tokens >> token) {
+                std::string jobsText;
+                if (token == "-j" || token == "--jobs") {
+                    if (!(tokens >> next))
+                        fail(source, lineNumber, "MAKEOPTS is missing a job count");
+                    jobsText = next;
+                } else if (token.starts_with("-j")) {
+                    jobsText = token.substr(2);
+                } else if (token.starts_with("--jobs=")) {
+                    jobsText = token.substr(7);
+                } else {
+                    fail(source, lineNumber, "unsupported MAKEOPTS token: " + token);
+                }
+                result.toolchain.jobs = parseJobs(jobsText, source, lineNumber);
+            }
+        } else if (key == "USE") {
+            std::istringstream tokens(value);
+            std::vector<std::string> flags;
+            std::string token;
+            while (tokens >> token)
+                flags.push_back(token);
+            checkFlags(flags, source, lineNumber);
+            for (const auto& flag : flags) {
+                const auto name = flag.starts_with('-') ? flag.substr(1) : flag;
+                bool replaced = false;
+                for (auto& existing : result.flags) {
+                    const auto existingName =
+                        existing.starts_with('-') ? existing.substr(1) : existing;
+                    if (existingName == name) {
+                        existing = flag;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced)
+                    result.flags.push_back(flag);
+            }
+        } else {
+            fail(source, lineNumber, "unknown key " + key + " in make.conf");
+        }
+    }
+}
+
 Config load(const std::string& path) {
     std::ifstream input(path, std::ios::binary);
     if (!input)

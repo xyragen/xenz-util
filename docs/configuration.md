@@ -1,10 +1,23 @@
 # Configuration
 
-The first implemented configuration slice is a strict parser for
-`/etc/xenzmil/xenzmil.conf`. It accepts one setting per line, `#` comments,
-double quoted strings, booleans, positive decimal `jobs`, and arrays of quoted
-strings. Unknown sections and keys, repeated sections or keys, malformed
-values, and invalid package names are rejected with a source and line number.
+Xenz reads two configuration files:
+
+- `/etc/xenz/xenz.conf` holds system, repository, kernel, and per-package settings.
+- `/etc/xenz/build/make.conf` holds build settings: compiler paths, compiler
+  flags, linker flags, LTO, jobs, and feature flags. It overrides the matching
+  `[toolchain]` and `[flags]` values from `xenz.conf`.
+
+Set `XENZ_CONFIG` to read a different main file and `XENZ_MAKE_CONF` to read a
+different `make.conf`. The old path `/etc/xenzmil/xenzmil.conf` is still read
+when `/etc/xenz/xenz.conf` is missing.
+
+## xenz.conf
+
+The parser is strict and deterministic. It accepts one setting per line, `#`
+comments, double quoted strings, booleans, positive decimal `jobs`, and arrays
+of quoted strings. Unknown sections and keys, repeated sections or keys,
+malformed values, and invalid package names are rejected with a source and
+line number.
 
 Supported sections are `[system]`, `[repos]`, `[toolchain]`, `[kernel]`,
 `[flags]`, and `[package."category/name"]`. The parser supplies these defaults:
@@ -25,29 +38,15 @@ initramfs = "dracut"
 [repos]
 index = "https://example.invalid/xenzmil-index.git"
 pkgs = "https://example.invalid/xenz-pkg-repo.git"
-local_iso_pkgs = "/var/cache/xenz/local"
+local_iso_pkgs = "/var/cache/xenz/pkgs"
 local_overlay = "/var/db/xenz/pkgs"
-
-[toolchain]
-cc = "gcc"
-cxx = "g++"
-linker = "ld"
-march = "native"
-cflags = "-O2 -pipe"
-cxxflags = "-O2 -pipe"
-ldflags = ""
-lto = false
-jobs = 8
 
 [kernel]
 source = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
 version = "6.12"
-config = "/etc/xenzmil/kernel.config"
+config = "/etc/xenz/kernel.config"
 localmodconfig = false
 strip_debug = false
-
-[flags]
-global = ["wayland", "pipewire", "-systemd"]
 
 [package."drivers/wayland-nvidia"]
 cc = "gcc"
@@ -56,21 +55,45 @@ flags = ["wayland", "vulkan"]
 version = "560.12"
 ```
 
-The C++ API is in `src/config/config.hpp`. `parse(text, source)` returns a
-validated `Config`; `load(path)` reads a file and returns the same model. A
-`PackageOverride` uses optional fields so callers can layer package settings
-over global toolchain and feature flag settings without losing whether a field
-was specified.
+## make.conf
+
+`/etc/xenz/build/make.conf` uses shell-style `KEY="value"` or `KEY='value'`
+lines. `#` starts a comment. Supported keys:
+
+- `CC`, `CXX`, `LD`: compiler and linker commands.
+- `MARCH`: value passed as `-march=<value>`.
+- `CFLAGS`, `CXXFLAGS`, `LDFLAGS`: compiler and linker flags.
+- `LTO`: `true`/`false`, `yes`/`no`, or `1`/`0`. Enabled LTO adds `-flto`.
+- `MAKEOPTS`: job count, for example `-j8` or `--jobs=8`.
+- `USE`: space-separated feature flags, using `flag` and `-flag` forms. A flag
+  replaces a global flag with the same name.
+
+Example:
+
+```sh
+CC="gcc"
+CXX="g++"
+LD="ld"
+MARCH="x86-64"
+CFLAGS="-O2 -pipe"
+CXXFLAGS="-O2 -pipe"
+LDFLAGS=""
+LTO=false
+MAKEOPTS="-j8"
+USE="wayland pipewire -systemd"
+```
+
+## Build environment
 
 `resolveBuildEnvironment(config, packageName, packageBuildEnv)` constructs the
 environment for package build commands. It starts with entries from the
 package's `build.env`, then writes the effective `CC`, `CXX`, `LD`, `CFLAGS`,
 `CXXFLAGS`, `LDFLAGS`, `LTO`, `MAKEFLAGS`, and `USE` values from the system
-configuration. Package toolchain values replace the corresponding global
-value. `march` and enabled LTO append their compiler and linker options.
-Package feature flags are applied after global flags; the package setting for
-the same feature replaces the global one. The resolved `USE` value is a
-space-separated list, and `MAKEFLAGS` is set to `-j<jobs>`.
+configuration and `make.conf`. Package toolchain values replace the
+corresponding global value. `march` and enabled LTO append their compiler and
+linker options. Package feature flags are applied after global flags; the
+package setting for the same feature replaces the global one. The resolved
+`USE` value is a space-separated list, and `MAKEFLAGS` is set to `-j<jobs>`.
 
 The package preparation API in `src/pkg/packagePatch.hpp` invokes only
 `packagepatch apply --config <pkg_config.yml> --workdir <build_dir>`. It uses
@@ -89,8 +112,9 @@ apply` before this parser is used.
 `xenz pkg --install` saves the resolved build environment for each package at
 `<root>/var/db/xenz/build-env/<category>/<name>`. `xenz config --rebuild`
 compares that snapshot with the resolved environment from the current config
-and rebuilds affected installed packages. `xenz pkg --remove` deletes the
-snapshot with the package manifest.
+and rebuilds affected installed packages. `xenz config --rebuild` also writes
+`/etc/xenz/build/build.env`. `xenz pkg --remove` deletes the snapshot with the
+package manifest.
 
 Build and run the parser tests with:
 

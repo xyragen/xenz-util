@@ -58,8 +58,9 @@ rejected. Install runs `packagepatch apply`
 into a temporary build tree under `var/db/xenz/build`, loads the `build`
 section, and runs `build.steps` then `build.install_steps` with `/bin/sh -c`.
 Build commands use the toolchain and flag environment from
-`/etc/xenzmil/xenzmil.conf` when that file exists; otherwise defaults are used.
-Set `XENZ_CONFIG` to read a different configuration file. `DESTDIR` points to a
+`/etc/xenz/xenz.conf` and `/etc/xenz/build/make.conf` when those files exist;
+otherwise defaults are used. Set `XENZ_CONFIG` to read a different main
+configuration file and `XENZ_MAKE_CONF` to read a different make.conf. `DESTDIR` points to a
 staging directory. After the install steps succeed, staged files and symlinks
 are copied into the target root and recorded in
 `var/db/xenz/installed/<category>/<name>`; a provided marker for that package
@@ -88,11 +89,12 @@ the same chroot build path for rebuilt packages.
 xenz config --rebuild [--rebuild-specific-package=<category/package>]
 ```
 
-Reads `/etc/xenzmil/xenzmil.conf`, or the file named by `XENZ_CONFIG`, resolves the effective toolchain, flag, and
-`USE` environment for the system or for one package override, and writes
-`/etc/xenzmil/build.env` as `KEY=VALUE` lines. `XENZ_ROOT` selects another
-target root for the environment file and installed packages; the default is
-`/`.
+Reads `/etc/xenz/xenz.conf`, or the file named by `XENZ_CONFIG`, overlays
+`/etc/xenz/build/make.conf` or the file named by `XENZ_MAKE_CONF`, resolves the
+effective toolchain, flag, and `USE` environment for the system or for one
+package override, and writes `/etc/xenz/build/build.env` as `KEY=VALUE` lines.
+`XENZ_ROOT` selects another target root for the environment file and installed
+packages; the default is `/`.
 
 The command reads installed package manifests under
 `var/db/xenz/installed` and compares each package's resolved build environment
@@ -111,7 +113,7 @@ xenz sync
 ```
 
 It reads `[repos].index` and `[repos].pkgs` from
-`/etc/xenzmil/xenzmil.conf`, then manages clones under `/var/db/xenz/index` and
+`/etc/xenz/xenz.conf`, then manages clones under `/var/db/xenz/index` and
 `/var/db/xenz/pkgs`. Missing repositories are cloned into a temporary sibling
 and renamed into place. Existing clean clones use `git pull --ff-only`;
 uncommitted or untracked local changes are preserved and cause the sync to

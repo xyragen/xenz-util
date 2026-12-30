@@ -98,6 +98,25 @@ version = "560.12"
                        "invalid package name accepted");
         requireFailure([] { xenz::config::parse("[flags]\nglobal = [\"\"]\n"); },
                        "empty feature flag accepted");
+
+        auto withMakeConf = config;
+        xenz::config::applyMakeConf(withMakeConf,
+                                    "CC=\"/usr/bin/gcc\"\n"
+                                    "CFLAGS=\"-O3 -pipe\"\n"
+                                    "LTO=yes\n"
+                                    "MAKEOPTS=\"-j12\"\n"
+                                    "USE=\"wayland -systemd testflag\"\n",
+                                    "test make.conf");
+        require(withMakeConf.toolchain.cc == "/usr/bin/gcc", "make.conf CC failed");
+        require(withMakeConf.toolchain.cflags == "-O3 -pipe", "make.conf CFLAGS failed");
+        require(withMakeConf.toolchain.lto, "make.conf LTO failed");
+        require(withMakeConf.toolchain.jobs == 12, "make.conf MAKEOPTS failed");
+        require(withMakeConf.flags.size() == 4 && withMakeConf.flags[3] == "testflag",
+                "make.conf USE failed");
+        requireFailure([] {
+            auto bad = xenz::config::Config{};
+            xenz::config::applyMakeConf(bad, "UNKNOWN_KEY=\"x\"\n", "bad make.conf");
+        }, "unknown make.conf key accepted");
         std::cout << "config tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

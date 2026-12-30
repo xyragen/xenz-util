@@ -48,7 +48,46 @@ std::string configFilePath() {
 	const char* overridePath = std::getenv("XENZ_CONFIG");
 	if (overridePath && *overridePath)
 		return overridePath;
-	return "/etc/xenzmil/xenzmil.conf";
+	const fs::path current("/etc/xenz/xenz.conf");
+	std::error_code ec;
+	if (fs::exists(current, ec))
+		return current.string();
+	const fs::path legacy("/etc/xenzmil/xenzmil.conf");
+	if (fs::exists(legacy, ec))
+		return legacy.string();
+	return current.string();
+}
+
+std::string makeConfPath() {
+	const char* overridePath = std::getenv("XENZ_MAKE_CONF");
+	if (overridePath && *overridePath)
+		return overridePath;
+	return "/etc/xenz/build/make.conf";
+}
+
+// Loads xenz.conf, then overlays /etc/xenz/build/make.conf when it exists.
+// When requireMain is false, missing xenz.conf falls back to defaults.
+config::Config loadEffectiveConfig(bool requireMain) {
+	config::Config settings{};
+	const auto configPath = configFilePath();
+	std::error_code ec;
+	if (fs::exists(configPath, ec)) {
+		settings = config::load(configPath);
+	} else if (requireMain) {
+		throw std::runtime_error(configPath + ": cannot open configuration");
+	}
+	const auto makeConf = makeConfPath();
+	if (fs::exists(makeConf, ec)) {
+		std::ifstream input(makeConf, std::ios::binary);
+		if (!input)
+			throw std::runtime_error(makeConf + ": cannot open configuration");
+		std::ostringstream contents;
+		contents << input.rdbuf();
+		if (input.bad())
+			throw std::runtime_error(makeConf + ": failed while reading configuration");
+		config::applyMakeConf(settings, contents.str(), makeConf);
+	}
+	return settings;
 }
 
 int usage(std::ostream& errors) {
@@ -248,7 +287,7 @@ int search(const std::vector<std::string>& arguments, std::ostream& output, std:
 		}
 	}
 	if (indexPaths.empty()) {
-		const auto config = config::load(configFilePath());
+		const auto config = loadEffectiveConfig(false);
 		const fs::path syncedIndex("/var/db/xenz/index/index.yml");
 		std::error_code indexEc;
 		if (fs::exists(syncedIndex, indexEc)) {
@@ -568,10 +607,7 @@ int install(const std::vector<std::string>& arguments, std::ostream& output, std
 		return 2;
 	}
 
-	config::Config settings{};
-	const auto configPath = configFilePath();
-	if (fs::exists(configPath))
-		settings = config::load(configPath);
+	const auto settings = loadEffectiveConfig(false);
 
 	const auto indexData = index::loadPackageIndex(
 		packageIndexPath(root, settings).string());
@@ -623,10 +659,7 @@ int remove(const std::vector<std::string>& arguments, std::ostream& output, std:
 		return 2;
 	}
 
-	config::Config settings{};
-	const auto configPath = configFilePath();
-	if (fs::exists(configPath))
-		settings = config::load(configPath);
+	const auto settings = loadEffectiveConfig(false);
 	const auto indexData = index::loadPackageIndex(
 		packageIndexPath(root, settings).string());
 	const auto* target = findPackage(indexData, packageId);
@@ -727,7 +760,7 @@ int configRebuild(const std::vector<std::string>& arguments, std::ostream& outpu
 		}
 	}
 
-	const auto config = config::load(configFilePath());
+	const auto config = loadEffectiveConfig(true);
 	fs::path root = "/";
 	if (const char* overrideRoot = std::getenv("XENZ_ROOT"); overrideRoot && *overrideRoot)
 		root = overrideRoot;
@@ -746,7 +779,7 @@ int configRebuild(const std::vector<std::string>& arguments, std::ostream& outpu
 
 	const auto buildEnv =
 		config::resolveBuildEnvironment(config, specificPackage.empty() ? "" : specificPackage);
-	const auto envPath = root / "etc/xenzmil/build.env";
+	const auto envPath = root / "etc/xenz/build/build.env";
 	std::error_code ec;
 	fs::create_directories(envPath.parent_path(), ec);
 	std::ofstream envFile(envPath);
@@ -804,7 +837,7 @@ int configRebuild(const std::vector<std::string>& arguments, std::ostream& outpu
 
 int sync(std::ostream& output, std::ostream& errors) {
 	try {
-		const auto settings = config::load(configFilePath());
+		const auto settings = loadEffectiveConfig(true);
 		const auto result = repo::sync(settings);
 		output << "Synchronized index and package repositories";
 		if (result.indexCloned || result.packagesCloned)
@@ -1024,11 +1057,20 @@ int genCreate(std::ostream& output, std::ostream& errors) {
 
 	const auto configPath = fs::path(configFilePath());
 	if (fs::exists(configPath, ec)) {
-		const auto target = stagedDir / "config/xenzmil.conf";
+		const auto target = stagedDir / "config/xenz.conf";
 		fs::create_directories(target.parent_path(), ec);
 		fs::copy_file(configPath, target, fs::copy_options::overwrite_existing, ec);
 		if (ec)
 			throw std::runtime_error("cannot store configuration in generation: " +
+									 ec.message());
+	}
+	const auto makeConf = fs::path(makeConfPath());
+	if (fs::exists(makeConf, ec)) {
+		const auto target = stagedDir / "config/build/make.conf";
+		fs::create_directories(target.parent_path(), ec);
+		fs::copy_file(makeConf, target, fs::copy_options::overwrite_existing, ec);
+		if (ec)
+			throw std::runtime_error("cannot store make.conf in generation: " +
 									 ec.message());
 	}
 
