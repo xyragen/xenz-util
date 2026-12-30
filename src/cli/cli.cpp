@@ -777,9 +777,13 @@ int configRebuild(const std::vector<std::string>& arguments, std::ostream& outpu
 			const auto buildSettings = pkg::loadPackageBuildConfig(recipePath.string());
 			const auto resolved =
 				config::resolveBuildEnvironment(config, packageId, buildSettings.env);
-			const auto oldSnapshot =
-				readBuildEnvSnapshot(buildEnvSnapshotPath(root, packageId));
-			const bool changed = oldSnapshot != resolved;
+			const auto snapshotPath = buildEnvSnapshotPath(root, packageId);
+			std::error_code snapshotEc;
+			const bool haveSnapshot = fs::exists(snapshotPath, snapshotEc);
+			const auto oldSnapshot = readBuildEnvSnapshot(snapshotPath);
+			if (!haveSnapshot)
+				writeBuildEnvSnapshot(snapshotPath, resolved);
+			const bool changed = haveSnapshot && oldSnapshot != resolved;
 			if (!changed && specificPackage.empty())
 				continue;
 			rebuildInstalledPackage(root, *metadata, config, output, useChroot);
