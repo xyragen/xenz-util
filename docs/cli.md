@@ -44,7 +44,10 @@ target package that already has an installed manifest is reported as already
 installed and left unchanged.
 
 For each package, install reads the recipe at
-`var/db/xenz/pkgs/<category>/<name>/pkg_config.yml`, runs `packagepatch apply`
+`var/db/xenz/pkgs/<category>/<name>/pkg_config.yml`. When `[repos].local_overlay`
+is set and contains `<category>/<name>/pkg_config.yml`, that recipe replaces the
+recipe under the target root. Invalid overlay paths that contain `..` are
+rejected. Install runs `packagepatch apply`
 into a temporary build tree under `var/db/xenz/build`, loads the `build`
 section, and runs `build.steps` then `build.install_steps` with `/bin/sh -c`.
 Build commands use the toolchain and flag environment from
@@ -106,9 +109,19 @@ variable `XENZ_GEN_DIR` overrides that path, which is useful for tests.
 
 ```sh
 xenz gen --list
+xenz gen --create
 xenz gen --rollback=<N> [--soft|--hard]
 xenz gen --rollback <N> [--soft|--hard]
 ```
+
+`--create` snapshots the installed package manifests, build environment
+snapshots, and configuration from the target root (`XENZ_ROOT`, default `/`)
+into the next `gen-<N>` directory. File and symlink content referenced by the
+manifests is stored once under `generations/objects` by content hash, with
+full content comparison before reuse, so equal content is deduplicated. The
+file list and object mapping are written to `files.manifest`. The new
+generation becomes `active` and `current`. Missing files are counted and
+skipped.
 
 Each generation `gen-*` is a directory. `--list` prints each generation name,
 `active` or `inactive`, and its recursive file size in bytes. The active name

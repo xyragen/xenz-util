@@ -142,28 +142,35 @@ int main() {
 				std::ifstream input(commitFile);
 				std::getline(input, commit);
 			}
-			write(packageDir / "pkg_config.yml",
-				  "name: demo\n"
-				  "version: \"1.0.0\"\n"
-				  "release: \"1\"\n"
-				  "description: demo package\n"
-				  "upstream:\n"
-				  "  url: " + upstreamDir.string() + "\n"
-				  "  type: git\n"
-				  "  commit: " + commit + "\n"
-				  "overlay:\n"
-				  "  target_version: \"1.0.0\"\n"
-				  "  target_commit: " + commit + "\n"
-				  "  patches: []\n"
-				  "  strip_paths: []\n"
-				  "build:\n"
-				  "  env: {}\n"
-				  "  workdir: .\n"
-				  "  steps: []\n"
-				  "  install_steps:\n"
-				  "    - mkdir -p \"$DESTDIR/usr/share/demo\" && echo \"$CFLAGS\" > "
-				  "\"$DESTDIR/usr/share/demo/file.txt\" && ln -s file.txt "
-				  "\"$DESTDIR/usr/share/demo/link.txt\"\n");
+			const auto recipeText = [&](const std::string& extraMarker) {
+				return "name: demo\n"
+					   "version: \"1.0.0\"\n"
+					   "release: \"1\"\n"
+					   "description: demo package\n"
+					   "upstream:\n"
+					   "  url: " + upstreamDir.string() + "\n"
+					   "  type: git\n"
+					   "  commit: " + commit + "\n"
+					   "overlay:\n"
+					   "  target_version: \"1.0.0\"\n"
+					   "  target_commit: " + commit + "\n"
+					   "  patches: []\n"
+					   "  strip_paths: []\n"
+					   "build:\n"
+					   "  env: {}\n"
+					   "  workdir: .\n"
+					   "  steps: []\n"
+					   "  install_steps:\n"
+					   "    - mkdir -p \"$DESTDIR/usr/share/demo\" && echo \"$CFLAGS\" > "
+					   "\"$DESTDIR/usr/share/demo/file.txt\" && ln -s file.txt "
+					   "\"$DESTDIR/usr/share/demo/link.txt\"" + extraMarker + "\n";
+			};
+			write(packageDir / "pkg_config.yml", recipeText(""));
+			// A recipe in local_overlay must override the target root recipe.
+			const auto overlayDir = baseDir / "local-overlay";
+			std::filesystem::create_directories(overlayDir / "sys-apps/demo");
+			write(overlayDir / "sys-apps/demo/pkg_config.yml",
+				  recipeText(" && echo overlay > \"$DESTDIR/usr/share/demo/from-overlay.txt\""));
 			write(installIndexPath,
 				  "schema: 2\n"
 				  "packages:\n"
@@ -181,6 +188,8 @@ int main() {
 			write(buildConfig,
 				  "[system]\n"
 				  "init = \"openrc\"\n"
+				  "[repos]\n"
+				  "local_overlay = \"" + overlayDir.string() + "\"\n"
 				  "[toolchain]\n"
 				  "cc = \"gcc\"\n"
 				  "cxx = \"g++\"\n"
@@ -206,6 +215,8 @@ int main() {
 			if (!std::filesystem::is_symlink(installedLink) ||
 				std::filesystem::read_symlink(installedLink) != "file.txt")
 				throw std::runtime_error("package install did not preserve symlink");
+			if (!std::filesystem::exists(installRoot / "usr/share/demo/from-overlay.txt"))
+				throw std::runtime_error("package install did not use local overlay recipe");
 			{
 				std::ifstream installedContent(installedFile);
 				std::string line;
@@ -247,10 +258,49 @@ int main() {
 										   "var/db/xenz/build-env/sys-apps/demo"))
 					throw std::runtime_error("config --rebuild did not keep build env snapshot");
 			}
-			if (oldPath)
-				setenv("PATH", oldPath, 1);
+			// --- gen --create ---
+			{
+				const auto createGenDir = baseDir / "create-generations";
+				setenv("XENZ_GEN_DIR", createGenDir.c_str(), 1);
+				std::ostringstream createOutput;
+				std::ostringstream createErrors;
+				if (xenz::cli::run({"gen", "--create"}, createOutput, createErrors) != 0)
+					throw std::runtime_error("gen --create failed: " + createErrors.str());
+				if (createOutput.str().find("gen-1") == std::string::npos)
+					throw std::runtime_error("gen --create did not report gen-1");
+				if (!std::filesystem::exists(createGenDir / "gen-1/files.manifest") ||
+					!std::filesystem::exists(createGenDir / "gen-1/packages/sys-apps/demo"))
+					throw std::runtime_error("gen --create did not store manifests");
+				if (!std::filesystem::exists(createGenDir / "active"))
+					throw std::runtime_error("gen --create did not create active directory");
+				std::size_t objectsBefore = 0;
+				for (const auto& entry :
+					 std::filesystem::directory_iterator(createGenDir / "objects")) {
+					(void)entry;
+					++objectsBefore;
+				}
+				if (objectsBefore == 0)
+					throw std::runtime_error("gen --create did not store any objects");
+				std::ostringstream secondOutput;
+				std::ostringstream secondErrors;
+				if (xenz::cli::run({"gen", "--create"}, secondOutput, secondErrors) != 0)
+					throw std::runtime_error("second gen --create failed: " + secondErrors.str());
+				if (secondOutput.str().find("gen-2") == std::string::npos)
+					throw std::runtime_error("second gen --create did not report gen-2");
+				std::size_t objectsAfter = 0;
+				for (const auto& entry :
+					 std::filesystem::directory_iterator(createGenDir / "objects")) {
+					(void)entry;
+					++objectsAfter;
+				}
+				if (objectsAfter != objectsBefore)
+					throw std::runtime_error("gen --create did not deduplicate equal content");
+				setenv("XENZ_GEN_DIR", genDir.c_str(), 1);
+			}
 			unsetenv("XENZ_ROOT");
 			unsetenv("XENZ_CONFIG");
+			if (oldPath)
+				setenv("PATH", oldPath, 1);
 
 			{
 				std::ostringstream againOutput;

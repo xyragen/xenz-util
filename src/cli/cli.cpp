@@ -55,8 +55,17 @@ int usage(std::ostream& errors) {
 			  "usage: xenz config --rebuild [--rebuild-specific-package=<category/package>]\n"
 			  "usage: xenz sync\n"
 			  "usage: xenz gen --list\n"
+			  "usage: xenz gen --create\n"
 			  "usage: xenz gen --rollback=<N> [--soft|--hard]\n";
 	return 2;
+}
+
+bool hasParentTraversal(const fs::path& path) {
+	for (const auto& part : path) {
+		if (part == "..")
+			return true;
+	}
+	return false;
 }
 
 bool validPackageId(std::string_view id) {
@@ -210,6 +219,22 @@ fs::path buildEnvSnapshotPath(const fs::path& root, const std::string& packageId
 	return root / "var/db/xenz/build-env" / packageId;
 }
 
+// Selects the recipe directory for a package. A recipe in the configured
+// local overlay takes precedence over the recipe stored under the target root.
+fs::path recipeDirectory(const fs::path& root, const config::Config& settings,
+						 const std::string& category, const std::string& name) {
+	if (!settings.repos.localOverlay.empty()) {
+		const fs::path overlay(settings.repos.localOverlay);
+		if (hasParentTraversal(overlay))
+			throw std::runtime_error("local_overlay path must not contain ..");
+		const auto candidate = overlay / category / name;
+		std::error_code ec;
+		if (fs::exists(candidate / "pkg_config.yml", ec))
+			return candidate;
+	}
+	return root / "var/db/xenz/pkgs" / category / name;
+}
+
 void writeBuildEnvSnapshot(const fs::path& path,
 							const std::map<std::string, std::string>& environment) {
 	std::error_code ec;
@@ -347,7 +372,8 @@ void copyTreeToRoot(const fs::path& staging, const fs::path& root,
 void installOne(const fs::path& root, const index::PackageMetadata& metadata,
 				const config::Config& settings, std::ostream& output) {
 	const std::string packageId = metadata.category + '/' + metadata.name;
-	const auto packageDir = root / "var/db/xenz/pkgs" / metadata.category / metadata.name;
+	const auto packageDir =
+		recipeDirectory(root, settings, metadata.category, metadata.name);
 	const auto configPath = packageDir / "pkg_config.yml";
 	if (!fs::exists(configPath))
 		throw std::runtime_error("package config not found: " + configPath.string());
@@ -600,8 +626,9 @@ int configRebuild(const std::vector<std::string>& arguments, std::ostream& outpu
 			const auto* metadata = findPackage(indexData, packageId);
 			if (!metadata)
 				throw std::runtime_error("package not found in index: " + packageId);
-			const auto recipePath = root / "var/db/xenz/pkgs" / metadata->category /
-								metadata->name / "pkg_config.yml";
+			const auto recipePath =
+				recipeDirectory(root, config, metadata->category, metadata->name) /
+				"pkg_config.yml";
 			if (!fs::exists(recipePath))
 				throw std::runtime_error("package config not found: " + recipePath.string());
 			const auto buildSettings = pkg::loadPackageBuildConfig(recipePath.string());
@@ -677,6 +704,224 @@ std::string readCurrentGeneration(const fs::path& genDir) {
 	std::string value;
 	std::getline(file, value);
 	return value;
+}
+
+std::string nextGenerationName(const fs::path& genDir) {
+	std::size_t highest = 0;
+	std::error_code ec;
+	if (fs::exists(genDir, ec)) {
+		for (const auto& entry : fs::directory_iterator(genDir, ec)) {
+			if (ec)
+				break;
+			if (!entry.is_directory(ec) || ec)
+				continue;
+			const auto name = entry.path().filename().string();
+			if (!name.starts_with("gen-") || name.size() == 4)
+				continue;
+			std::size_t number = 0;
+			bool digits = true;
+			for (const char c : name.substr(4)) {
+				if (c < '0' || c > '9') {
+					digits = false;
+					break;
+				}
+				number = number * 10 + static_cast<std::size_t>(c - '0');
+			}
+			if (digits && number > highest)
+				highest = number;
+		}
+	}
+	return "gen-" + std::to_string(highest + 1);
+}
+
+// Keeps file content once under generations/objects. Equal content reuses an
+// existing object; different content with the same hash gets a suffix.
+std::string storeGenerationObject(const fs::path& genDir, const std::string& content) {
+	const auto objects = genDir / "objects";
+	std::error_code ec;
+	fs::create_directories(objects, ec);
+	const auto digest = std::hash<std::string>{}(content);
+	std::ostringstream base;
+	base << std::hex << digest;
+	for (std::size_t attempt = 0;; ++attempt) {
+		const auto name = attempt == 0 ? base.str() : base.str() + "-" + std::to_string(attempt);
+		const auto path = objects / name;
+		if (fs::exists(path, ec)) {
+			std::ifstream existing(path, std::ios::binary);
+			std::ostringstream buffer;
+			buffer << existing.rdbuf();
+			if (buffer.str() == content)
+				return name;
+			continue;
+		}
+		std::ofstream object(path, std::ios::binary);
+		if (!object || !object.write(content.data(), static_cast<std::streamsize>(content.size())))
+			throw std::runtime_error("cannot write generation object: " + path.string());
+		return name;
+	}
+}
+
+void copyDirectoryContents(const fs::path& from, const fs::path& to) {
+	std::error_code ec;
+	if (!fs::is_directory(from, ec))
+		return;
+	for (const auto& entry : fs::recursive_directory_iterator(from, ec)) {
+		if (ec)
+			break;
+		const auto relative = entry.path().lexically_relative(from);
+		const auto destination = to / relative;
+		if (entry.is_directory(ec) && !ec) {
+			fs::create_directories(destination, ec);
+		} else if (entry.is_regular_file(ec) && !ec) {
+			fs::create_directories(destination.parent_path(), ec);
+			fs::copy_file(entry.path(), destination, fs::copy_options::overwrite_existing,
+						  ec);
+		}
+		if (ec)
+			throw std::runtime_error("cannot copy generation data: " + ec.message());
+	}
+}
+
+bool safeManifestPath(const std::string& relative) {
+	if (relative.empty() || relative.front() == '/' ||
+		relative.find('\\') != std::string::npos || relative.find('\0') != std::string::npos)
+		return false;
+	const fs::path path(relative);
+	return !hasParentTraversal(path);
+}
+
+int genCreate(std::ostream& output, std::ostream& errors) {
+	fs::path root = "/";
+	if (const char* overrideRoot = std::getenv("XENZ_ROOT"); overrideRoot && *overrideRoot)
+		root = overrideRoot;
+	const auto genDir = generationRoot();
+	const auto genName = nextGenerationName(genDir);
+	const auto stagedDir = genDir / (genName + ".tmp");
+	const auto finalDir = genDir / genName;
+	std::error_code ec;
+	fs::create_directories(genDir, ec);
+	fs::remove_all(stagedDir, ec);
+	fs::create_directories(stagedDir, ec);
+	if (ec) {
+		errors << "xenz: cannot prepare generation directory: " << ec.message() << '\n';
+		return 1;
+	}
+
+	const auto installedIds = installedPackageIds(root);
+	std::size_t storedFiles = 0;
+	std::size_t skippedFiles = 0;
+	std::size_t objectCount = 0;
+	std::ofstream filesManifest(stagedDir / "files.manifest");
+	if (!filesManifest)
+		throw std::runtime_error("cannot write generation file manifest");
+
+	for (const auto& packageId : installedIds) {
+		const auto manifestPath = installedManifestPath(root, packageId);
+		const auto packageManifestTarget = stagedDir / "packages" / packageId;
+		fs::create_directories(packageManifestTarget.parent_path(), ec);
+		fs::copy_file(manifestPath, packageManifestTarget, fs::copy_options::overwrite_existing,
+					  ec);
+		if (ec)
+			throw std::runtime_error("cannot store package manifest: " + ec.message());
+
+		const auto snapshotPath = buildEnvSnapshotPath(root, packageId);
+		if (fs::exists(snapshotPath, ec)) {
+			const auto snapshotTarget = stagedDir / "build-env" / packageId;
+			fs::create_directories(snapshotTarget.parent_path(), ec);
+			fs::copy_file(snapshotPath, snapshotTarget,
+						  fs::copy_options::overwrite_existing, ec);
+			if (ec)
+				throw std::runtime_error("cannot store build environment snapshot: " +
+										 ec.message());
+		}
+
+		std::ifstream manifest(manifestPath);
+		std::string relative;
+		while (std::getline(manifest, relative)) {
+			if (relative.empty())
+				continue;
+			if (!safeManifestPath(relative))
+				throw std::runtime_error("unsafe path in installed manifest: " + relative);
+			const auto source = root / relative;
+			std::error_code kindEc;
+			const auto status = fs::symlink_status(source, kindEc);
+			if (kindEc || !fs::exists(status)) {
+				++skippedFiles;
+				continue;
+			}
+			std::string content;
+			const char* type = "file";
+			if (fs::is_symlink(status)) {
+				type = "link";
+				content = fs::read_symlink(source, kindEc).generic_string();
+			} else if (fs::is_regular_file(status)) {
+				std::ifstream input(source, std::ios::binary);
+				std::ostringstream buffer;
+				buffer << input.rdbuf();
+				content = buffer.str();
+			} else {
+				++skippedFiles;
+				continue;
+			}
+			if (kindEc)
+				throw std::runtime_error("cannot read generation input " + relative + ": " +
+									 kindEc.message());
+			const auto object = storeGenerationObject(genDir, content);
+			filesManifest << relative << '\t' << type << '\t' << object << '\n';
+			++storedFiles;
+		}
+	}
+	filesManifest.close();
+	if (!filesManifest)
+		throw std::runtime_error("failed to write generation file manifest");
+
+	const auto configPath = fs::path(configFilePath());
+	if (fs::exists(configPath, ec)) {
+		const auto target = stagedDir / "config/xenzmil.conf";
+		fs::create_directories(target.parent_path(), ec);
+		fs::copy_file(configPath, target, fs::copy_options::overwrite_existing, ec);
+		if (ec)
+			throw std::runtime_error("cannot store configuration in generation: " +
+									 ec.message());
+	}
+
+	if (fs::exists(genDir / "objects", ec)) {
+		for (const auto& entry : fs::directory_iterator(genDir / "objects", ec)) {
+			if (!ec && entry.is_regular_file(ec) && !ec)
+				++objectCount;
+		}
+	}
+
+	fs::rename(stagedDir, finalDir, ec);
+	if (ec) {
+		errors << "xenz: cannot create generation: " << ec.message() << '\n';
+		return 1;
+	}
+
+	// Keep the active directory as a copy of the newest generation.
+	const auto activeDir = genDir / "active";
+	const auto activeStaged = genDir / "active.new";
+	fs::remove_all(activeStaged, ec);
+	copyDirectoryContents(finalDir, activeStaged);
+	fs::remove_all(activeDir, ec);
+	fs::rename(activeStaged, activeDir, ec);
+	if (ec) {
+		errors << "xenz: cannot activate generation: " << ec.message() << '\n';
+		return 1;
+	}
+	{
+		std::ofstream currentFile(genDir / "current");
+		if (!currentFile)
+			throw std::runtime_error("cannot write current generation marker");
+		currentFile << genName << '\n';
+	}
+
+	output << "Created generation " << genName << " (" << installedIds.size() << " packages, "
+		   << storedFiles << " files, " << objectCount << " objects)";
+	if (skippedFiles > 0)
+		output << ", " << skippedFiles << " missing files skipped";
+	output << ".\n";
+	return 0;
 }
 
 int genList(std::ostream& output, std::ostream&) {
@@ -855,6 +1100,11 @@ int run(const std::vector<std::string>& arguments, std::ostream& output, std::os
 				return usage(errors);
 			if (arguments[1] == "--list")
 				return genList(output, errors);
+			if (arguments[1] == "--create") {
+				if (arguments.size() != 2)
+					return usage(errors);
+				return genCreate(output, errors);
+			}
 			if (arguments[1] == "--rollback" || arguments[1].starts_with("--rollback="))
 				return genRollback(arguments, output, errors);
 			return usage(errors);
