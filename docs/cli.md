@@ -31,7 +31,7 @@ xenz pkg --remove <category/package> [--root=<path>]
 ```
 
 `--root` selects the target root directory. The default is `/`. For example,
-`--root=/mnt` installs into a manually mounted target system.
+`--root=/mnt/xenzmil` installs into a manually mounted target system.
 
 Install reads `var/db/xenz/index/index.yml` under the target root and resolves
 both build and runtime dependencies from the schema 2 dependency lists. A
