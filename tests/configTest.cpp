@@ -117,6 +117,19 @@ version = "560.12"
             auto bad = xenz::config::Config{};
             xenz::config::applyMakeConf(bad, "UNKNOWN_KEY=\"x\"\n", "bad make.conf");
         }, "unknown make.conf key accepted");
+
+        const auto defaults = xenz::config::parse(xenz::config::defaultConfigText(),
+                                                  "default xenz.conf");
+        require(defaults.system.init == "openrc", "default init failed");
+        require(defaults.repos.index.find("xenzmil-index") != std::string::npos,
+                "default index repo failed");
+        require(defaults.repos.pkgs.find("xenz-pkg-repo") != std::string::npos,
+                "default package repo failed");
+        auto defaultBuild = defaults;
+        xenz::config::applyMakeConf(defaultBuild,
+                                    xenz::config::defaultMakeConfText(4), "default make.conf");
+        require(defaultBuild.toolchain.cc == "gcc", "default make.conf CC failed");
+        require(defaultBuild.toolchain.jobs == 4, "default make.conf jobs failed");
         std::cout << "config tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

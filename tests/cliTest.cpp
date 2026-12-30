@@ -203,7 +203,7 @@ int main() {
 			const auto providedDir = installRoot / "var/db/xenz/provided/sys-devel";
 			std::filesystem::create_directories(providedDir);
 			write(providedDir / "toolchain", "provided by build environment\n");
-			const auto buildConfig = baseDir / "xenzmil.conf";
+			const auto buildConfig = baseDir / "xenz.conf";
 			write(buildConfig,
 				  "[system]\n"
 				  "init = \"openrc\"\n"
@@ -358,9 +358,12 @@ int main() {
 
 		// --- config --rebuild ---
 		{
+			const auto missingConfig = baseDir / "missing-xenz.conf";
+			setenv("XENZ_CONFIG", missingConfig.c_str(), 1);
 			std::ostringstream output;
 			std::ostringstream errors;
 			const int status = xenz::cli::run({"config", "--rebuild"}, output, errors);
+			unsetenv("XENZ_CONFIG");
 			if (status != 1)
 				throw std::runtime_error("rebuild missing config was not a runtime error");
 		}
@@ -439,9 +442,12 @@ int main() {
 
 		// --- sync (validation only: missing config file) ---
 		{
+			const auto missingConfig = baseDir / "missing-xenz.conf";
+			setenv("XENZ_CONFIG", missingConfig.c_str(), 1);
 			std::ostringstream output;
 			std::ostringstream errors;
 			const int status = xenz::cli::run({"sync"}, output, errors);
+			unsetenv("XENZ_CONFIG");
 			if (status != 1)
 				throw std::runtime_error("sync missing config was not a runtime error");
 		}

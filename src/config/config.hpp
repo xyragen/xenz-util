@@ -80,6 +80,12 @@ struct Config {
 // and line number where possible.
 Config parse(std::string_view text, std::string_view source = "xenz.conf");
 
+// Default configuration written when /etc/xenz/xenz.conf is missing.
+std::string defaultConfigText();
+
+// Default make.conf written when /etc/xenz/build/make.conf is missing.
+std::string defaultMakeConfText(std::size_t jobs);
+
 // Reads a configuration file and applies the same validation as parse().
 Config load(const std::string& path);
 

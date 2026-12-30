@@ -32,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -44,39 +45,77 @@ namespace {
 
 namespace fs = std::filesystem;
 
+constexpr const char* defaultConfigPath = "/etc/xenz/xenz.conf";
+constexpr const char* defaultMakeConfPath = "/etc/xenz/build/make.conf";
+
 std::string configFilePath() {
 	const char* overridePath = std::getenv("XENZ_CONFIG");
 	if (overridePath && *overridePath)
 		return overridePath;
-	const fs::path current("/etc/xenz/xenz.conf");
-	std::error_code ec;
-	if (fs::exists(current, ec))
-		return current.string();
-	const fs::path legacy("/etc/xenzmil/xenzmil.conf");
-	if (fs::exists(legacy, ec))
-		return legacy.string();
-	return current.string();
+	return defaultConfigPath;
 }
 
 std::string makeConfPath() {
 	const char* overridePath = std::getenv("XENZ_MAKE_CONF");
 	if (overridePath && *overridePath)
 		return overridePath;
-	return "/etc/xenz/build/make.conf";
+	return defaultMakeConfPath;
+}
+
+// Writes a default configuration file when the default path is missing.
+// Errors are reported through error and leave the file absent.
+bool writeDefaultConfig(const fs::path& path, std::string_view content, std::string& error) {
+	std::error_code ec;
+	fs::create_directories(path.parent_path(), ec);
+	if (ec) {
+		error = path.string() + ": cannot create configuration directory: " + ec.message();
+		return false;
+	}
+	std::ofstream output(path, std::ios::binary);
+	if (!output) {
+		error = path.string() + ": cannot write default configuration";
+		return false;
+	}
+	output << content;
+	if (!output) {
+		error = path.string() + ": failed while writing default configuration";
+		return false;
+	}
+	return true;
 }
 
 // Loads xenz.conf, then overlays /etc/xenz/build/make.conf when it exists.
+// With default paths, missing files are created from built-in defaults.
 // When requireMain is false, missing xenz.conf falls back to defaults.
 config::Config loadEffectiveConfig(bool requireMain) {
 	config::Config settings{};
+	const bool hasConfigOverride = [] {
+		const char* value = std::getenv("XENZ_CONFIG");
+		return value && *value;
+	}();
+	const bool hasMakeConfOverride = [] {
+		const char* value = std::getenv("XENZ_MAKE_CONF");
+		return value && *value;
+	}();
+	const bool defaultPaths = !hasConfigOverride && !hasMakeConfOverride;
 	const auto configPath = configFilePath();
+	const auto makeConf = makeConfPath();
 	std::error_code ec;
+	std::string writeError;
+	if (!fs::exists(configPath, ec) && defaultPaths) {
+		const auto defaultJobs =
+			static_cast<std::size_t>(std::max(1u, std::thread::hardware_concurrency()));
+		writeDefaultConfig(configPath, config::defaultConfigText(), writeError);
+		if (!fs::exists(makeConf, ec))
+			writeDefaultConfig(makeConf, config::defaultMakeConfText(defaultJobs), writeError);
+	}
 	if (fs::exists(configPath, ec)) {
 		settings = config::load(configPath);
 	} else if (requireMain) {
+		if (!writeError.empty())
+			throw std::runtime_error(writeError);
 		throw std::runtime_error(configPath + ": cannot open configuration");
 	}
-	const auto makeConf = makeConfPath();
 	if (fs::exists(makeConf, ec)) {
 		std::ifstream input(makeConf, std::ios::binary);
 		if (!input)

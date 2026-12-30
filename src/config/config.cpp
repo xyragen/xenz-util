@@ -470,6 +470,43 @@ void applyMakeConf(Config& result, std::string_view text, std::string_view sourc
     }
 }
 
+std::string defaultConfigText() {
+    return "[system]\n"
+           "hostname = \"xenzmil\"\n"
+           "init = \"openrc\"\n"
+           "init_sh = \"/bin/dash\"\n"
+           "user_sh = \"/bin/bash\"\n"
+           "initramfs = \"dracut\"\n\n"
+           "[repos]\n"
+           "index = \"https://github.com/xyragen/xenzmil-index.git\"\n"
+           "pkgs = \"https://github.com/xyragen/xenz-pkg-repo.git\"\n"
+           "local_iso_pkgs = \"/var/cache/xenz/pkgs\"\n"
+           "local_overlay = \"/var/db/xenz/pkgs\"\n\n"
+           "[kernel]\n"
+           "source = \"https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git\"\n"
+           "version = \"7.4\"\n"
+           "config = \"/etc/xenz/kernel.config\"\n"
+           "localmodconfig = false\n"
+           "strip_debug = false\n";
+}
+
+std::string defaultMakeConfText(std::size_t jobs) {
+    if (jobs == 0)
+        jobs = 1;
+    return "# Xenz build settings. xenz reads this file after /etc/xenz/xenz.conf.\n"
+           "CC=\"gcc\"\n"
+           "CXX=\"g++\"\n"
+           "LD=\"ld\"\n"
+           "CFLAGS=\"-O2 -pipe\"\n"
+           "CXXFLAGS=\"-O2 -pipe\"\n"
+           "LDFLAGS=\"\"\n"
+           "LTO=false\n"
+           "MAKEOPTS=\"-j" +
+           std::to_string(jobs) +
+           "\"\n"
+           "USE=\"-systemd\"\n";
+}
+
 Config load(const std::string& path) {
     std::ifstream input(path, std::ios::binary);
     if (!input)

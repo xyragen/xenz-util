@@ -5,11 +5,13 @@ Xenz reads two configuration files:
 - `/etc/xenz/xenz.conf` holds system, repository, kernel, and per-package settings.
 - `/etc/xenz/build/make.conf` holds build settings: compiler paths, compiler
   flags, linker flags, LTO, jobs, and feature flags. It overrides the matching
-  `[toolchain]` and `[flags]` values from `xenz.conf`.
+  `[toolchain]` and `[flags]` values from `xenz.conf`. Missing default files
+  are created on first use.
 
 Set `XENZ_CONFIG` to read a different main file and `XENZ_MAKE_CONF` to read a
-different `make.conf`. The old path `/etc/xenzmil/xenzmil.conf` is still read
-when `/etc/xenz/xenz.conf` is missing.
+different `make.conf`. When the default paths are missing, `xenz` creates
+`/etc/xenz/xenz.conf` and `/etc/xenz/build/make.conf` with these defaults. The
+old `/etc/xenzmil/xenzmil.conf` path is no longer read.
 
 ## xenz.conf
 

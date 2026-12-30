@@ -58,7 +58,8 @@ rejected. Install runs `packagepatch apply`
 into a temporary build tree under `var/db/xenz/build`, loads the `build`
 section, and runs `build.steps` then `build.install_steps` with `/bin/sh -c`.
 Build commands use the toolchain and flag environment from
-`/etc/xenz/xenz.conf` and `/etc/xenz/build/make.conf` when those files exist;
+`/etc/xenz/xenz.conf` and `/etc/xenz/build/make.conf`. Missing default files
+are created with built-in defaults on first use;
 otherwise defaults are used. Set `XENZ_CONFIG` to read a different main
 configuration file and `XENZ_MAKE_CONF` to read a different make.conf. `DESTDIR` points to a
 staging directory. After the install steps succeed, staged files and symlinks
