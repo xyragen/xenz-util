@@ -86,6 +86,12 @@ escaping the prepared source tree. YAML syntax is parsed with libyaml. The
 complete package schema and patch validation still happen in `packagepatch
 apply` before this parser is used.
 
+`xenz pkg --install` saves the resolved build environment for each package at
+`<root>/var/db/xenz/build-env/<category>/<name>`. `xenz config --rebuild`
+compares that snapshot with the resolved environment from the current config
+and rebuilds affected installed packages. `xenz pkg --remove` deletes the
+snapshot with the package manifest.
+
 Build and run the parser tests with:
 
 ```sh

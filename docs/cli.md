@@ -70,9 +70,19 @@ xenz config --rebuild [--rebuild-specific-package=<category/package>]
 
 Reads `/etc/xenzmil/xenzmil.conf`, or the file named by `XENZ_CONFIG`, resolves the effective toolchain, flag, and
 `USE` environment for the system or for one package override, and writes
-`/etc/xenzmil/build.env` as `KEY=VALUE` lines. A missing or invalid
-configuration returns status 1. Rebuilding packages is not yet wired to this
-command; it only regenerates the build environment file.
+`/etc/xenzmil/build.env` as `KEY=VALUE` lines. `XENZ_ROOT` selects another
+target root for the environment file and installed packages; the default is
+`/`.
+
+The command reads installed package manifests under
+`var/db/xenz/installed` and compares each package's resolved build environment
+with the snapshot saved at `var/db/xenz/build-env/<category>/<name>` when the
+package was installed. Packages whose toolchain, flags, or options changed are
+rebuilt from their recipe with the same staging, manifest, and snapshot flow
+as `xenz pkg --install`. `--rebuild-specific-package` rebuilds only that
+installed package, even when its saved environment is unchanged. A missing or
+invalid configuration, unknown package, missing recipe, or failed build returns
+status 1.
 
 ## Repository sync
 

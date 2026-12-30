@@ -161,7 +161,7 @@ int main() {
 				  "  workdir: .\n"
 				  "  steps: []\n"
 				  "  install_steps:\n"
-				  "    - mkdir -p \"$DESTDIR/usr/share/demo\" && echo hello > "
+				  "    - mkdir -p \"$DESTDIR/usr/share/demo\" && echo \"$CFLAGS\" > "
 				  "\"$DESTDIR/usr/share/demo/file.txt\" && ln -s file.txt "
 				  "\"$DESTDIR/usr/share/demo/link.txt\"\n");
 			write(installIndexPath,
@@ -185,6 +185,7 @@ int main() {
 				  "cc = \"gcc\"\n"
 				  "cxx = \"g++\"\n"
 				  "linker = \"ld\"\n"
+				  "cflags = \"-O2\"\n"
 				  "jobs = 1\n");
 			setenv("XENZ_CONFIG", buildConfig.c_str(), 1);
 
@@ -198,9 +199,6 @@ int main() {
 			const int status = xenz::cli::run(
 				{"pkg", "--install", "sys-apps/demo", "--root=" + installRoot.string()}, output,
 				errors);
-			if (oldPath)
-				setenv("PATH", oldPath, 1);
-			unsetenv("XENZ_CONFIG");
 			if (status != 0)
 				throw std::runtime_error("package install failed: " + errors.str());
 			if (!std::filesystem::exists(installedFile))
@@ -208,6 +206,51 @@ int main() {
 			if (!std::filesystem::is_symlink(installedLink) ||
 				std::filesystem::read_symlink(installedLink) != "file.txt")
 				throw std::runtime_error("package install did not preserve symlink");
+			{
+				std::ifstream installedContent(installedFile);
+				std::string line;
+				std::getline(installedContent, line);
+				if (line != "-O2")
+					throw std::runtime_error("package install ignored CFLAGS");
+			}
+
+			// --- config --rebuild rebuilds installed package with new flags ---
+			setenv("XENZ_ROOT", installRoot.c_str(), 1);
+			write(buildConfig,
+				  "[system]\n"
+				  "init = \"openrc\"\n"
+				  "[toolchain]\n"
+				  "cc = \"gcc\"\n"
+				  "cxx = \"g++\"\n"
+				  "linker = \"ld\"\n"
+				  "cflags = \"-O3\"\n"
+				  "jobs = 1\n");
+			{
+				std::ostringstream rebuildOutput;
+				std::ostringstream rebuildErrors;
+				const int rebuildStatus = xenz::cli::run(
+					{"config", "--rebuild", "--rebuild-specific-package=sys-apps/demo"},
+					rebuildOutput, rebuildErrors);
+				if (rebuildStatus != 0)
+					throw std::runtime_error("config --rebuild failed: " + rebuildErrors.str());
+				std::ifstream installedContent(installedFile);
+				std::string line;
+				std::getline(installedContent, line);
+				if (line != "-O3")
+					throw std::runtime_error("config --rebuild did not rebuild package with new CFLAGS");
+				std::ifstream envFile(installRoot / "etc/xenzmil/build.env");
+				std::ostringstream envContents;
+				envContents << envFile.rdbuf();
+				if (envContents.str().find("CFLAGS=-O3") == std::string::npos)
+					throw std::runtime_error("config --rebuild did not write build.env");
+				if (!std::filesystem::exists(installRoot /
+										   "var/db/xenz/build-env/sys-apps/demo"))
+					throw std::runtime_error("config --rebuild did not keep build env snapshot");
+			}
+			if (oldPath)
+				setenv("PATH", oldPath, 1);
+			unsetenv("XENZ_ROOT");
+			unsetenv("XENZ_CONFIG");
 
 			{
 				std::ostringstream againOutput;
@@ -231,6 +274,9 @@ int main() {
 				if (std::filesystem::exists(installedFile) ||
 					std::filesystem::exists(installedLink))
 					throw std::runtime_error("package remove did not delete installed files");
+				if (std::filesystem::exists(installRoot /
+											"var/db/xenz/build-env/sys-apps/demo"))
+					throw std::runtime_error("package remove did not delete build env snapshot");
 			}
 		}
 #endif

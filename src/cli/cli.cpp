@@ -55,7 +55,8 @@ int usage(std::ostream& errors) {
 			  "usage: xenz config --rebuild [--rebuild-specific-package=<category/package>]\n"
 			  "usage: xenz sync\n"
 			  "usage: xenz gen --list\n"
-			  "usage: xenz gen --rollback=<N> [--soft|--hard]\n";
+			  "usage: xenz gen --rollback=<N> [--soft|--hard]\n"
+			  "usage: xenz gen --create\n";
 	return 2;
 }
 
@@ -206,6 +207,51 @@ fs::path providedMarkerPath(const fs::path& root, const std::string& packageId) 
 	return root / "var/db/xenz/provided" / packageId;
 }
 
+fs::path buildEnvSnapshotPath(const fs::path& root, const std::string& packageId) {
+	return root / "var/db/xenz/build-env" / packageId;
+}
+
+void writeBuildEnvSnapshot(const fs::path& path,
+							const std::map<std::string, std::string>& environment) {
+	std::error_code ec;
+	fs::create_directories(path.parent_path(), ec);
+	std::ofstream snapshot(path);
+	if (!snapshot)
+		throw std::runtime_error("cannot write build environment snapshot: " + path.string());
+	for (const auto& [key, value] : environment)
+		snapshot << key << '=' << value << '\n';
+	if (!snapshot)
+		throw std::runtime_error("failed to write build environment snapshot: " + path.string());
+}
+
+std::map<std::string, std::string> readBuildEnvSnapshot(const fs::path& path) {
+	std::map<std::string, std::string> environment;
+	std::ifstream snapshot(path);
+	if (!snapshot)
+		return environment;
+	std::string line;
+	while (std::getline(snapshot, line)) {
+		const auto equals = line.find('=');
+		if (equals == std::string::npos)
+			continue;
+		environment[line.substr(0, equals)] = line.substr(equals + 1);
+	}
+	return environment;
+}
+
+std::vector<std::string> readManifestPaths(const fs::path& path) {
+	std::vector<std::string> paths;
+	std::ifstream manifest(path);
+	if (!manifest)
+		return paths;
+	std::string line;
+	while (std::getline(manifest, line)) {
+		if (!line.empty())
+			paths.push_back(line);
+	}
+	return paths;
+}
+
 // A package is satisfied when its installed manifest exists or when a marker
 // records that the package is provided by the build environment.
 bool packageSatisfied(const fs::path& root, const std::string& packageId) {
@@ -324,7 +370,9 @@ void installOne(const fs::path& root, const index::PackageMetadata& metadata,
 	if (!fs::is_directory(buildRoot))
 		throw std::runtime_error("build workdir not found: " + buildRoot.string());
 
-	auto environment = config::resolveBuildEnvironment(settings, packageId, buildSettings.env);
+	const auto buildEnvironment =
+		config::resolveBuildEnvironment(settings, packageId, buildSettings.env);
+	auto environment = buildEnvironment;
 	environment["DESTDIR"] = stagingDir.string();
 
 	runBuildSteps("build step", buildSettings.steps, buildRoot, environment);
@@ -341,6 +389,7 @@ void installOne(const fs::path& root, const index::PackageMetadata& metadata,
 		throw std::runtime_error("cannot write installed manifest: " + manifestPath.string());
 	for (const auto& path : installedPaths)
 		manifest << path << '\n';
+	writeBuildEnvSnapshot(buildEnvSnapshotPath(root, packageId), buildEnvironment);
 
 	fs::remove_all(buildBase, ec);
 	output << "Installed " << packageId << " (" << installedPaths.size() << " files).\n";
@@ -446,8 +495,47 @@ int remove(const std::vector<std::string>& arguments, std::ostream& output, std:
 	}
 	manifest.close();
 	fs::remove(manifestPath, ec);
+	fs::remove(buildEnvSnapshotPath(root, packageId), ec);
 	output << "Removed " << packageId << " (" << removed << " files).\n";
 	return 0;
+}
+
+// Reinstall one package while keeping the old files until the new build succeeds.
+void rebuildInstalledPackage(const fs::path& root, const index::PackageMetadata& metadata,
+							 const config::Config& settings, std::ostream& output) {
+	const std::string packageId = metadata.category + '/' + metadata.name;
+	const auto oldPaths = readManifestPaths(installedManifestPath(root, packageId));
+	installOne(root, metadata, settings, output);
+	const auto newPaths = readManifestPaths(installedManifestPath(root, packageId));
+	const std::set<std::string> kept(newPaths.begin(), newPaths.end());
+	std::error_code ec;
+	for (const auto& relative : oldPaths) {
+		if (kept.count(relative))
+			continue;
+		fs::remove(root / relative, ec);
+		if (ec)
+			throw std::runtime_error("cannot remove stale packaged file " + relative + ": " +
+									 ec.message());
+	}
+}
+
+std::vector<std::string> installedPackageIds(const fs::path& root) {
+	std::vector<std::string> ids;
+	std::error_code ec;
+	const auto installedDir = root / "var/db/xenz/installed";
+	if (!fs::exists(installedDir, ec))
+		return ids;
+	for (const auto& entry : fs::recursive_directory_iterator(installedDir, ec)) {
+		if (ec)
+			break;
+		if (!entry.is_regular_file(ec) || ec)
+			continue;
+		const auto relative = entry.path().lexically_relative(installedDir).generic_string();
+		if (validPackageId(relative))
+			ids.push_back(relative);
+	}
+	std::sort(ids.begin(), ids.end());
+	return ids;
 }
 
 // ---------------------------------------------------------------------------
@@ -472,26 +560,115 @@ int configRebuild(const std::vector<std::string>& arguments, std::ostream& outpu
 	}
 
 	const auto config = config::load(configFilePath());
+	fs::path root = "/";
+	if (const char* overrideRoot = std::getenv("XENZ_ROOT"); overrideRoot && *overrideRoot)
+		root = overrideRoot;
+
+	std::vector<std::string> packages;
+	if (!specificPackage.empty()) {
+		std::error_code ec;
+		if (!fs::exists(installedManifestPath(root, specificPackage), ec)) {
+			errors << "xenz: package is not installed: " << specificPackage << '\n';
+			return 1;
+		}
+		packages.push_back(specificPackage);
+	} else {
+		packages = installedPackageIds(root);
+	}
+
 	const auto buildEnv =
 		config::resolveBuildEnvironment(config, specificPackage.empty() ? "" : specificPackage);
-
-	const auto envPath = "/etc/xenzmil/build.env";
+	const auto envPath = root / "etc/xenzmil/build.env";
+	std::error_code ec;
+	fs::create_directories(envPath.parent_path(), ec);
 	std::ofstream envFile(envPath);
 	if (!envFile) {
-		errors << "xenz: cannot write build environment file: " << envPath << '\n';
+		errors << "xenz: cannot write build environment file: " << envPath.string() << '\n';
 		return 1;
 	}
 	for (const auto& [key, value] : buildEnv)
 		envFile << key << '=' << value << '\n';
 	if (!envFile) {
-		errors << "xenz: failed to write build environment file: " << envPath << '\n';
+		errors << "xenz: failed to write build environment file: " << envPath.string() << '\n';
 		return 1;
+	}
+
+	std::size_t rebuilt = 0;
+	if (!packages.empty()) {
+		const auto indexData =
+			index::loadPackageIndex((root / "var/db/xenz/index/index.yml").string());
+		for (const auto& packageId : packages) {
+			const auto* metadata = findPackage(indexData, packageId);
+			if (!metadata)
+				throw std::runtime_error("package not found in index: " + packageId);
+			const auto recipePath = root / "var/db/xenz/pkgs" / metadata->category /
+								metadata->name / "pkg_config.yml";
+			if (!fs::exists(recipePath))
+				throw std::runtime_error("package config not found: " + recipePath.string());
+			const auto buildSettings = pkg::loadPackageBuildConfig(recipePath.string());
+			const auto resolved =
+				config::resolveBuildEnvironment(config, packageId, buildSettings.env);
+			const auto oldSnapshot =
+				readBuildEnvSnapshot(buildEnvSnapshotPath(root, packageId));
+			const bool changed = oldSnapshot != resolved;
+			if (!changed && specificPackage.empty())
+				continue;
+			rebuildInstalledPackage(root, *metadata, config, output);
+			++rebuilt;
+		}
 	}
 
 	output << "Rebuilt build environment";
 	if (!specificPackage.empty())
 		output << " for " << specificPackage;
-	output << ".\n";
+	output << " (" << rebuilt << " packages).\n";
+	return 0;
+}
+
+// ---------------------------------------------------------------------------
+// pkg --search (with --index-file support)
+// ---------------------------------------------------------------------------
+
+int searchWithIndex(const std::vector<std::string>& arguments, std::ostream& output,
+					std::ostream& errors) {
+	if (arguments.size() < 3 || arguments[2].empty() || arguments[2].starts_with("--"))
+		return usage(errors);
+	const std::string query = arguments[2];
+	std::vector<std::string> indexPaths;
+	for (std::size_t i = 3; i < arguments.size(); ++i) {
+		if (arguments[i] == "--index-file") {
+			if (i + 1 >= arguments.size() || arguments[i + 1].empty())
+				return usage(errors);
+			indexPaths.push_back(arguments[++i]);
+		} else if (arguments[i].starts_with("--index-file=")) {
+			const auto path = arguments[i].substr(std::string_view("--index-file=").size());
+			if (path.empty())
+				return usage(errors);
+			indexPaths.push_back(path);
+		} else {
+			return usage(errors);
+		}
+	}
+	if (indexPaths.empty()) {
+		const auto config = config::load(configFilePath());
+		if (!config.repos.localIsoPkgs.empty())
+			indexPaths.push_back(
+				(fs::path(config.repos.localIsoPkgs) / "index.yml").string());
+		indexPaths.push_back("/var/db/xenz/index/index.yml");
+	}
+
+	std::size_t totalMatches = 0;
+	for (const auto& path : indexPaths) {
+		const auto index = index::loadPackageIndex(path);
+		const auto matches = index::searchPackages(index, query);
+		for (const auto* package : matches) {
+			output << package->category << '/' << package->name << '\t' << package->version << '\t'
+				  << package->description << '\n';
+		}
+		totalMatches += matches.size();
+	}
+	if (totalMatches == 0)
+		output << "No packages found.\n";
 	return 0;
 }
 
