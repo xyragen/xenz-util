@@ -791,7 +791,7 @@ std::vector<std::string> listGenerationDirs(const fs::path& genDir) {
 		if (!entry.is_directory(ec) || ec)
 			continue;
 		const auto name = entry.path().filename().string();
-		if (name != "active" && !name.starts_with("saved-"))
+		if (name.starts_with("gen-") && name.find(".tmp") == std::string::npos)
 			generations.push_back(name);
 	}
 	std::sort(generations.begin(), generations.end());

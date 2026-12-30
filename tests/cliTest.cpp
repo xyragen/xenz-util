@@ -314,6 +314,12 @@ int main() {
 				}
 				if (objectsAfter != objectsBefore)
 					throw std::runtime_error("gen --create did not deduplicate equal content");
+				std::ostringstream listOutput;
+				std::ostringstream listErrors;
+				if (xenz::cli::run({"gen", "--list"}, listOutput, listErrors) != 0)
+					throw std::runtime_error("gen --list after create failed: " + listErrors.str());
+				if (listOutput.str().find("objects") != std::string::npos)
+					throw std::runtime_error("gen --list showed objects directory as a generation");
 				setenv("XENZ_GEN_DIR", genDir.c_str(), 1);
 			}
 			unsetenv("XENZ_ROOT");
