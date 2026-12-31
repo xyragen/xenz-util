@@ -25,7 +25,9 @@ Supported sections are `[system]`, `[repos]`, `[toolchain]`, `[kernel]`,
 `[flags]`, and `[package."category/name"]`. The parser supplies these defaults:
 OpenRC, `/bin/dash`, `/bin/bash`, dracut, gcc, g++, ld, LTO disabled, and one
 build job. `system.init` accepts `openrc`, `runit`, `s6`, or `dinit`. Shell
-paths must be absolute.
+paths must be absolute. `system.initramfs` names the tool that regenerates
+`/boot/initramfs-linux.img` during generation boot updates; the default is
+`dracut`.
 
 Example:
 

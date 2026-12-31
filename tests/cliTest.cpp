@@ -17,6 +17,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -322,6 +323,57 @@ int main() {
 					throw std::runtime_error("gen --list showed objects directory as a generation");
 				setenv("XENZ_GEN_DIR", genDir.c_str(), 1);
 			}
+			// --- gen --create boot update failure cleans up the generation ---
+			{
+				const auto bootRoot = baseDir / "boot-root";
+				const auto bootGenDir = baseDir / "boot-generations";
+				std::filesystem::create_directories(bootRoot / "boot/grub");
+				std::filesystem::create_directories(bootRoot / "usr/lib/modules/7.4.0");
+				std::filesystem::create_directories(bootRoot / "usr/bin");
+				write(bootRoot / "boot/vmlinuz-linux", "kernel\n");
+				write(bootRoot / "usr/lib/modules/7.4.0/vmlinuz", "kernel\n");
+				write(bootRoot / "boot/grub/grub.cfg",
+					  "menuentry \"XenzmilOS\" {\n"
+					  "    linux /boot/vmlinuz-linux root=UUID=abcd rw\n"
+					  "}\n");
+				const auto bootConfig = baseDir / "boot-xenz.conf";
+				write(bootConfig, "[system]\ninitramfs = \"dracut\"\n");
+				std::filesystem::create_directories(bootGenDir);
+				setenv("XENZ_ROOT", bootRoot.c_str(), 1);
+				setenv("XENZ_GEN_DIR", bootGenDir.c_str(), 1);
+				setenv("XENZ_CONFIG", bootConfig.c_str(), 1);
+				{
+					std::ostringstream bootOutput;
+					std::ostringstream bootErrors;
+					const int bootStatus =
+						xenz::cli::run({"gen", "--create"}, bootOutput, bootErrors);
+					if (bootStatus != 1)
+						throw std::runtime_error(
+							"gen --create with missing initramfs tool was not an error");
+					if (std::filesystem::exists(bootGenDir / "gen-1"))
+						throw std::runtime_error(
+							"failed boot update left a generation behind");
+				}
+				write(bootRoot / "usr/bin/dracut", "#!/bin/sh\nexit 0\n");
+				if (::chmod((bootRoot / "usr/bin/dracut").c_str(), 0755) != 0)
+					throw std::runtime_error("cannot mark fake dracut executable");
+				{
+					std::ostringstream bootOutput;
+					std::ostringstream bootErrors;
+					if (geteuid() != 0) {
+						const int bootStatus =
+							xenz::cli::run({"gen", "--create"}, bootOutput, bootErrors);
+						if (bootStatus != 1)
+							throw std::runtime_error(
+								"gen --create boot update without root was not an error");
+						if (std::filesystem::exists(bootGenDir / "gen-1"))
+							throw std::runtime_error(
+								"failed privileged boot update left a generation behind");
+					}
+				}
+				setenv("XENZ_GEN_DIR", genDir.c_str(), 1);
+				unsetenv("XENZ_ROOT");
+			}
 			unsetenv("XENZ_ROOT");
 			unsetenv("XENZ_CONFIG");
 			if (oldPath)
@@ -401,6 +453,9 @@ int main() {
 		}
 
 		// --- gen --rollback with generations ---
+		const auto rollbackRoot = baseDir / "rollback-root";
+		std::filesystem::create_directories(rollbackRoot);
+		setenv("XENZ_ROOT", rollbackRoot.c_str(), 1);
 		std::filesystem::create_directories(genDir / "gen-1");
 		std::filesystem::create_directories(genDir / "gen-2");
 		write(genDir / "gen-1/marker", "one\n");
@@ -439,6 +494,7 @@ int main() {
 			if (status != 0)
 				throw std::runtime_error("gen --rollback overflow should wrap to first");
 		}
+		unsetenv("XENZ_ROOT");
 
 		// --- sync (validation only: missing config file) ---
 		{

@@ -138,7 +138,7 @@ xenz gen --rollback <N> [--soft|--hard]
 ```
 
 `--create` snapshots the installed package manifests, build environment
-snapshots, and configuration from the target root (`XENZ_ROOT`, default `/`)
+snapshots, boot metadata, and configuration from the target root (`XENZ_ROOT`, default `/`)
 into the next `gen-<N>` directory. File and symlink content referenced by the
 manifests is stored once under `generations/objects` by content hash, with
 full content comparison before reuse, so equal content is deduplicated. The
@@ -158,8 +158,27 @@ The selected generation is copied to `active` through a temporary directory and
 `--hard` discards newer generation directories after activation. Missing
 generations and missing targets return status 1.
 
-Kernel command line markers, initramfs regeneration, and GRUB menu updates are
-not yet implemented for generations.
+When the target root has `/boot/vmlinuz-linux`, generation changes also update
+the boot configuration. `--create` records the kernel module release and base
+kernel arguments in `boot.env` inside the generation, regenerates
+`/boot/initramfs-linux.img` with the configured `system.initramfs` tool
+(`dracut` by default), and rewrites `/boot/grub/grub.cfg` with one menu entry
+per stored generation. Every entry adds a `xenz.generation=<name>` marker to
+the kernel command line, and the active generation is the GRUB default. The
+EFI menu copies under `/boot/efi/EFI/BOOT/grub.cfg` and
+`/boot/efi/EFI/XenzmilOS/grub.cfg` are updated when their directories exist.
+Base kernel arguments are read from the existing GRUB `linux` line, or from the
+root entry in `/etc/fstab` when no GRUB line exists; old generation markers are
+removed before the new marker is added. `--rollback` regenerates the initramfs
+for the selected generation's recorded kernel release, or for the current
+kernel when the generation has no `boot.env`, and points the GRUB default at
+that generation.
+
+Initramfs regeneration for a target root other than `/` runs the tool inside a
+chroot and requires root privileges. A missing initramfs tool, an unknown
+kernel release, or a failed initramfs command stops generation creation or
+rollback with status 1; a failed `--create` boot update removes the new
+generation directory. Roots without `/boot/vmlinuz-linux` skip boot updates.
 
 Exit codes: 0 on success, 1 on runtime or validation failure, 2 on invalid
 command syntax.

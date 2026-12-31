@@ -37,9 +37,13 @@ target_include_directories(xenzIndex PUBLIC src PRIVATE ${LIBYAML_INCLUDE_DIR})
 target_link_libraries(xenzIndex PUBLIC ${LIBYAML_LIBRARY})
 target_compile_options(xenzIndex PRIVATE -Wall -Wextra -Wpedantic)
 
+add_library(xenzBoot src/boot/bootConfig.cpp)
+target_include_directories(xenzBoot PUBLIC src)
+target_compile_options(xenzBoot PRIVATE -Wall -Wextra -Wpedantic)
+
 add_library(xenzCli src/cli/cli.cpp)
 target_include_directories(xenzCli PUBLIC src)
-target_link_libraries(xenzCli PUBLIC xenzConfig xenzIndex xenzPackageConfig xenzPackagePatch)
+target_link_libraries(xenzCli PUBLIC xenzConfig xenzIndex xenzPackageConfig xenzPackagePatch xenzBoot)
 target_compile_options(xenzCli PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(xenzRepoSync src/repo/sync.cpp)
@@ -83,6 +87,11 @@ if(BUILD_TESTING)
     target_link_libraries(repoSyncTest PRIVATE xenzRepoSync)
     target_compile_options(repoSyncTest PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME repoSyncTest COMMAND repoSyncTest)
+
+    add_executable(bootTest tests/bootTest.cpp)
+    target_link_libraries(bootTest PRIVATE xenzBoot)
+    target_compile_options(bootTest PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME bootTest COMMAND bootTest)
 
     set(PACKAGEPATCH_EXECUTABLE "${CMAKE_SOURCE_DIR}/../pakpatch/bin/packagepatch")
     if(EXISTS "${PACKAGEPATCH_EXECUTABLE}")

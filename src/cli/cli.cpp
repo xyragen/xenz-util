@@ -10,6 +10,7 @@
 
 #include "cli.hpp"
 
+#include "boot/bootConfig.hpp"
 #include "config/config.hpp"
 #include "index/packageIndex.hpp"
 #include "pkg/packageConfig.hpp"
@@ -900,6 +901,18 @@ fs::path generationRoot() {
 	return "/var/db/xenz/generations";
 }
 
+std::size_t generationNumber(const std::string& name) {
+	if (!name.starts_with("gen-") || name.size() == 4)
+		return 0;
+	std::size_t number = 0;
+	for (const char c : name.substr(4)) {
+		if (c < '0' || c > '9')
+			return 0;
+		number = number * 10 + static_cast<std::size_t>(c - '0');
+	}
+	return number;
+}
+
 std::vector<std::string> listGenerationDirs(const fs::path& genDir) {
 	std::error_code ec;
 	std::vector<std::string> generations;
@@ -914,8 +927,46 @@ std::vector<std::string> listGenerationDirs(const fs::path& genDir) {
 		if (name.starts_with("gen-") && name.find(".tmp") == std::string::npos)
 			generations.push_back(name);
 	}
-	std::sort(generations.begin(), generations.end());
+	std::sort(generations.begin(), generations.end(), [](const std::string& left,
+														 const std::string& right) {
+		const auto leftNumber = generationNumber(left);
+		const auto rightNumber = generationNumber(right);
+		if (leftNumber != rightNumber)
+			return leftNumber < rightNumber;
+		return left < right;
+	});
 	return generations;
+}
+
+// Regenerates the initramfs and rewrites the GRUB generation menu after the
+// active generation changes. Does nothing when the target root has no kernel.
+bool updateGenerationBoot(const fs::path& root, const fs::path& genDir,
+						  const std::string& current, const boot::BootInfo& info) {
+	if (!info.kernelInstalled)
+		return false;
+	const auto settings = loadEffectiveConfig(false);
+	const auto& tool = settings.system.initramfs;
+	if (!boot::initramfsToolInstalled(root, tool))
+		throw std::runtime_error("initramfs tool not found in target root: " + tool);
+	if (info.kernelRelease.empty())
+		throw std::runtime_error("cannot determine kernel release for initramfs regeneration");
+	const auto command = boot::initramfsCommand(tool, info.kernelRelease);
+	const auto canonicalRoot = fs::weakly_canonical(root);
+	int status = 0;
+	if (canonicalRoot == "/") {
+		status = runShellCommand(command, "/", {});
+	} else {
+		if (geteuid() != 0)
+			throw std::runtime_error(
+				"regenerating initramfs for a target root requires root privileges");
+		verifyChrootRoot(canonicalRoot);
+		status = runChrootShellCommand(command, canonicalRoot, "/", {});
+	}
+	if (status != 0)
+		throw std::runtime_error("initramfs regeneration failed with status " +
+								 std::to_string(status));
+	boot::writeGrubConfig(root, listGenerationDirs(genDir), current, info);
+	return true;
 }
 
 std::string readCurrentGeneration(const fs::path& genDir) {
@@ -1113,6 +1164,10 @@ int genCreate(std::ostream& output, std::ostream& errors) {
 									 ec.message());
 	}
 
+	const auto bootInfo = boot::detectBootInfo(root);
+	if (bootInfo.kernelInstalled)
+		boot::writeBootInfo(stagedDir, bootInfo);
+
 	if (fs::exists(genDir / "objects", ec)) {
 		for (const auto& entry : fs::directory_iterator(genDir / "objects", ec)) {
 			if (!ec && entry.is_regular_file(ec) && !ec)
@@ -1124,6 +1179,17 @@ int genCreate(std::ostream& output, std::ostream& errors) {
 	if (ec) {
 		errors << "xenz: cannot create generation: " << ec.message() << '\n';
 		return 1;
+	}
+
+	bool bootUpdated = false;
+	if (bootInfo.kernelInstalled) {
+		try {
+			bootUpdated = updateGenerationBoot(root, genDir, genName, bootInfo);
+		} catch (const std::exception& error) {
+			fs::remove_all(finalDir, ec);
+			throw std::runtime_error(std::string("cannot update boot configuration: ") +
+									 error.what());
+		}
 	}
 
 	// Keep the active directory as a copy of the newest generation.
@@ -1149,6 +1215,8 @@ int genCreate(std::ostream& output, std::ostream& errors) {
 	if (skippedFiles > 0)
 		output << ", " << skippedFiles << " missing files skipped";
 	output << ".\n";
+	if (bootUpdated)
+		output << "Updated boot configuration for " << genName << ".\n";
 	return 0;
 }
 
@@ -1227,6 +1295,9 @@ int genRollback(const std::vector<std::string>& arguments, std::ostream& output,
 		errors << "xenz: no generations found\n";
 		return 1;
 	}
+	fs::path root = "/";
+	if (const char* overrideRoot = std::getenv("XENZ_ROOT"); overrideRoot && *overrideRoot)
+		root = overrideRoot;
 
 	const std::size_t currentIndex = generations.size() - 1;
 	const std::size_t targetIndex = (rollbackN > static_cast<int>(currentIndex))
@@ -1239,6 +1310,12 @@ int genRollback(const std::vector<std::string>& arguments, std::ostream& output,
 		errors << "xenz: rollback target not found: " << targetDir.string() << '\n';
 		return 1;
 	}
+
+	boot::BootInfo bootInfo;
+	const auto currentBoot = boot::detectBootInfo(root);
+	if (currentBoot.kernelInstalled &&
+		(!boot::readBootInfo(targetDir, bootInfo) || !bootInfo.kernelInstalled))
+		bootInfo = currentBoot;
 
 	const auto activeDir = genDir / "active";
 	const auto stagedDir = genDir / "active.new";
@@ -1283,6 +1360,16 @@ int genRollback(const std::vector<std::string>& arguments, std::ostream& output,
 		}
 	}
 
+	bool bootUpdated = false;
+	if (bootInfo.kernelInstalled) {
+		try {
+			bootUpdated = updateGenerationBoot(root, genDir, targetGen, bootInfo);
+		} catch (const std::exception& error) {
+			throw std::runtime_error(std::string("cannot update boot configuration: ") +
+									 error.what());
+		}
+	}
+
 	{
 		std::ofstream currentFile(genDir / "current");
 		if (!currentFile)
@@ -1292,6 +1379,8 @@ int genRollback(const std::vector<std::string>& arguments, std::ostream& output,
 
 	output << "Rolled back " << rollbackN << " generation(s) to " << targetGen
 		   << (hard ? " (hard)" : " (soft)") << ".\n";
+	if (bootUpdated)
+		output << "Updated boot configuration for " << targetGen << ".\n";
 	return 0;
 }
 

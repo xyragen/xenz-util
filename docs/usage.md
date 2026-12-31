@@ -144,8 +144,13 @@ not duplicated. `--list` shows each generation and its size. `--rollback`
 activates an older generation; `--soft` keeps the previous active generation as
 `saved-<timestamp>`, while `--hard` removes newer generations.
 
-Kernel command line markers, initramfs rebuilds, and GRUB menu updates for
-generations are not implemented yet.
+When a kernel is installed in the target root, `--create` and `--rollback` also
+regenerate `/boot/initramfs-linux.img` with the configured initramfs tool and
+rewrite `/boot/grub/grub.cfg` with one entry per generation. Each kernel
+command line gets a `xenz.generation=<name>` marker, and the active generation
+is the default GRUB entry. The generation's kernel release and base kernel
+arguments are saved in `boot.env`. Boot updates for a target root other than
+`/` need root privileges because the initramfs tool runs inside a chroot.
 
 ## Configuration
 
