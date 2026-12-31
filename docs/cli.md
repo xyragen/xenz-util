@@ -3,6 +3,9 @@
 The `xenz` command implements package search, package installation and removal,
 build environment reconciliation, repository sync, and generation rollback.
 
+For common workflows, see [usage.md](usage.md). For installing the XenzmilOS
+operating system, see the `xenzmil-os` repository and its installation guide.
+
 ## Package search
 
 ```sh
